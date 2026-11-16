@@ -19,6 +19,8 @@ Targets (one 1-second-ahead target per query, the 2x2 quadrants of the main came
   "t3"  JEPA latent: the future main-camera image embedding (frozen SigLIP + connector,
         cached) passed through the VLM text layers with EMA LoRA weights, mean-pooled per
         quadrant, then layer-normed. d = VLM hidden size.
+  "t2"  DINO features (LOG-007): frozen DINOv2 ViT-B/14 patch features of the future main-camera
+        frame (cached), mean-pooled per quadrant, then layer-normed. d = 768.
   "t5"  low-resolution optical flow: RAFT flow (t -> t+1 s), 8x8 grid, 4x4x2 per quadrant,
         standardised with cached dataset statistics. d = 32.
 Loss: mean squared error over valid samples (future inside the episode / clip).
@@ -30,13 +32,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-TARGET_DIMS = {"t5": 32}
+TARGET_DIMS = {"t5": 32, "t2": 768}
 
 
 class Foresight(nn.Module):
     def __init__(self, hidden: int, expert_hidden: int, target: str, mode: str, k: int = 4, ema_tau: float = 0.996):
         super().__init__()
-        assert target in ("t3", "t5") and mode in ("tr", "tt")
+        assert target in ("t2", "t3", "t5") and mode in ("tr", "tt")
         self.target, self.mode, self.k, self.hidden, self.ema_tau = target, mode, k, hidden, ema_tau
         d = hidden if target == "t3" else TARGET_DIMS[target]
         self.d = d
@@ -263,6 +265,11 @@ def t3_target(policy, future_emb):
         outs, _ = vwe.forward(attention_mask=att2d, position_ids=pos, past_key_values=None,
                               inputs_embeds=[x, None], use_cache=True)
     return F.layer_norm(quadrant_pool(outs[0].float()), (fs.hidden,))
+
+
+def t2_target(future_dino):
+    """future_dino: (B, 4, 768) cached quadrant-pooled DINOv2 features of the future frame."""
+    return F.layer_norm(future_dino.float(), (future_dino.shape[-1],))
 
 
 def standardise(fs, target):

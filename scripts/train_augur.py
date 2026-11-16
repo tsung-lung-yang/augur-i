@@ -25,7 +25,7 @@ Environment variables (defaults are the registered settings):
   AUGUR_LORA_R       LoRA rank, default 16
   AUGUR_LORA_ALPHA   LoRA alpha, default 2 * rank
   AUGUR_LORA_TARGETS comma list, default q_proj,k_proj,v_proj,o_proj
-  AUGUR_TARGET       none | t3 | t5                (default none = T0)
+  AUGUR_TARGET       none | t2 | t3 | t5           (default none = T0)
   AUGUR_MODE         tr | tt                       (default tr)
   AUGUR_K            foresight tokens, default 4
   AUGUR_LAMBDA       foresight loss weight, default 0.1
@@ -73,7 +73,7 @@ FS_K = int(os.environ.get("AUGUR_K", "4"))
 FS_LAMBDA = float(os.environ.get("AUGUR_LAMBDA", "0.1"))
 FS_INIT = os.environ.get("AUGUR_INIT", "")
 FS_CACHE = os.path.expanduser(os.environ.get("AUGUR_CACHE", "~/augur/data/foresight_cache"))
-assert FS_TARGET in ("none", "t3", "t5") and FS_MODE in ("tr", "tt")
+assert FS_TARGET in ("none", "t2", "t3", "t5") and FS_MODE in ("tr", "tt")
 _FS = {}  # runtime state of the foresight module: fs, reader arrays
 
 
@@ -227,7 +227,8 @@ def setup_foresight(policy):
     rd = {"fut": np.load(os.path.join(FS_CACHE, "libero_future.npy")),
           "valid": np.load(os.path.join(FS_CACHE, "libero_valid.npy"))}
     assert (rd["fut"] >= 0).all(), "LIBERO foresight cache incomplete"
-    rd["arr"] = np.load(os.path.join(FS_CACHE, "libero_emb.npy" if FS_TARGET == "t3" else "libero_flow.npy"), mmap_mode="r")
+    arr_name = {"t2": "libero_dino.npy", "t3": "libero_emb.npy", "t5": "libero_flow.npy"}[FS_TARGET]
+    rd["arr"] = np.load(os.path.join(FS_CACHE, arr_name), mmap_mode="r")
     _FS.update(fs=fs, AF=AF, reader=rd, dev=dev)
     orig_forward = policy.forward
 
@@ -255,6 +256,8 @@ def foresight_targets(index):
     if FS_TARGET == "t3":
         emb = torch.from_numpy(np.array(rd["arr"][rd["fut"][rows]])).to(dev)
         tgt = AF.t3_target(_FS["policy_ref"], emb).float()
+    elif FS_TARGET == "t2":
+        tgt = AF.t2_target(torch.from_numpy(np.array(rd["arr"][rd["fut"][rows]])).to(dev))
     else:
         tgt = AF.standardise(fs, torch.from_numpy(np.array(rd["arr"][rows])).to(dev))
     return tgt, valid

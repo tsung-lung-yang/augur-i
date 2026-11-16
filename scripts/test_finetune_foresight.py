@@ -3,7 +3,7 @@
 Run in the `augur` env (does not touch the GPU, safe while training runs):
   HF_HUB_OFFLINE=1 CUDA_VISIBLE_DEVICES= python scripts/test_finetune_foresight.py
 Uses a randomly initialised SmolVLA and a small fake target cache in a temp directory.
-Checks, for T0 (no foresight), t3-TR and t5-TT:
+Checks, for T0 (no foresight), t3-TR, t5-TT and t2-TR:
   1. setup: pretraining LoRA / queries / head / EMA are loaded exactly; TT conditioning is new.
   2. loss: the training loss equals action loss + lambda * foresight loss; invalid rows are
      masked; gradients reach LoRA, queries, head (and the conditioning projection for TT).
@@ -46,6 +46,7 @@ np.save(f"{cache}/libero_future.npy", fut)
 np.save(f"{cache}/libero_valid.npy", valid)
 np.save(f"{cache}/libero_emb.npy", rng.normal(0, 1, (N, 64, D)).astype(np.float16))
 np.save(f"{cache}/libero_flow.npy", rng.normal(0, 0.02, (N, 4, 32)).astype(np.float16))
+np.save(f"{cache}/libero_dino.npy", rng.normal(0, 1, (N, 4, 768)).astype(np.float16))
 json.dump({"libero": {"mean": [0.001] * 32, "std": [0.02] * 32}, "ssv2": {"mean": [0.0] * 32, "std": [0.05] * 32}},
           open(f"{cache}/flow_stats.json", "w"))
 TA.FS_CACHE = cache
@@ -205,6 +206,7 @@ def run(target, mode):
 run("none", "tr")
 run("t3", "tr")
 run("t5", "tt")
+run("t2", "tr")
 
 print("\n=== preprocessor wrapper / eval_mixed", flush=True)
 w = TA._KeepIndex(lambda b: {k: v for k, v in b.items() if k != "index"})

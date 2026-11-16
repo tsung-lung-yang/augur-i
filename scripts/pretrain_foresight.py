@@ -18,7 +18,8 @@ Inputs
   un-augmented frames. Only samples whose true 1-second future exists are drawn.
 Targets (scripts/augur_foresight.py, cache from scripts/foresight_cache.py)
   t3  future embedding -> VLM text layers with EMA LoRA (tau 0.996) -> quadrant pool -> LN
-  t5  RAFT flow tokens standardised with flow_stats.json
+  t5  RAFT flow tokens standardised with flow_stats.json (per source)
+  t2  future DINOv2 quadrant features (cache from scripts/dino_cache.py), layer-normed
 Validation: 1 in 50 LIBERO episodes and 1 in 50 SSv2 clips are excluded from training;
   a fixed set of up to 512 samples per source is scored every --val_every steps (loss and
   foresight error, i.e. cosine distance), no augmentation.
@@ -48,7 +49,7 @@ from torch.utils.data import DataLoader, Dataset
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 p = argparse.ArgumentParser()
-p.add_argument("--target", choices=["t3", "t5"], required=True)
+p.add_argument("--target", choices=["t2", "t3", "t5"], required=True)
 p.add_argument("--data", choices=["hr", "r"], required=True)
 p.add_argument("--out", required=True)
 p.add_argument("--cache", default="~/augur/data/foresight_cache")
@@ -107,6 +108,10 @@ class CacheReader:
             if self._emb is None:
                 self._emb = np.load(cache / f"{self.src}_emb.npy", mmap_mode="r")
             return torch.from_numpy(np.array(self._emb[self.future[row]]))  # (64, D) fp16
+        if args.target == "t2":
+            if self._flow is None:
+                self._flow = np.load(cache / f"{self.src}_dino.npy", mmap_mode="r")
+            return torch.from_numpy(np.array(self._flow[self.future[row]]))  # (4, 768) fp16
         if self._flow is None:
             self._flow = np.load(cache / f"{self.src}_flow.npy", mmap_mode="r")
         return torch.from_numpy(np.array(self._flow[row]))  # (4, 32) fp16
@@ -273,6 +278,8 @@ def make_target(tgt, src):
     if args.target == "t3":
         with torch.no_grad():
             return AF.t3_target(policy, tgt).float()
+    if args.target == "t2":
+        return AF.t2_target(tgt)
     src = src.to(dev)[:, None, None]
     out_ = torch.empty_like(tgt, dtype=torch.float32)
     for i, (mu, sd) in FLOW_STATS.items():
