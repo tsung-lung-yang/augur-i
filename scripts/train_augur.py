@@ -46,6 +46,10 @@ Remedy switches (LOG-008, C-line round 1; all off by default, so registered cond
                      stop-grad z_hat), view 2 = the same samples with an extra strong colour jitter
                      (brightness/contrast/saturation 0.5, hue 0.1; no shift), on the first
                      AUGUR_INVAR_FRAC (default 0.5) of the batch
+  AUGUR_INVAR_VIEW   how view 2 is made: "jitter" (default, colour only) or "randconv" (random
+                     convolution, Xu et al. 2021: a random k x k colour filter, k in {1,3,5,7},
+                     min-max rescaled and mixed with the image by a random weight; changes
+                     textures as well as colours, aimed at the background-texture axis)
 All other arguments are lerobot-train arguments, e.g.
   python scripts/train_augur.py --policy.type=smolvla --policy.load_vlm_weights=true \
     --policy.push_to_hub=false --policy.use_amp=true --dataset.repo_id=lerobot/libero \
@@ -95,6 +99,8 @@ DRIFT_LREF = float(os.environ.get("AUGUR_DRIFT_LREF", "0.364"))
 INVAR_W = float(os.environ.get("AUGUR_INVAR", "0"))
 INVAR_FRAC = float(os.environ.get("AUGUR_INVAR_FRAC", "0.5"))
 INVAR_JITTER = dict(brightness=0.5, contrast=0.5, saturation=0.5, hue=0.1)
+INVAR_VIEW = os.environ.get("AUGUR_INVAR_VIEW", "jitter")
+assert INVAR_VIEW in ("jitter", "randconv")
 assert FS_TARGET in ("none", "t2", "t3", "t5") and FS_MODE in ("tr", "tt")
 assert not (FS_TARGET == "none" and (FS_DETACH or INVAR_W > 0)), "detach / invariance need a foresight target"
 _FS = {}  # runtime state of the foresight module: fs, reader arrays
@@ -295,7 +301,7 @@ def setup_foresight(policy):
             p.register_hook(_make_hook(p))
         msg += "; remedy: foresight does not update LoRA"
     if INVAR_W > 0:
-        msg += f"; remedy: appearance invariance w={INVAR_W} on {INVAR_FRAC:.0%} of the batch"
+        msg += f"; remedy: appearance invariance w={INVAR_W} on {INVAR_FRAC:.0%} of the batch, view {INVAR_VIEW}"
     return fs, msg
 
 
@@ -312,7 +318,8 @@ def invariance_loss(policy, batch, z_ref):
         v = b2[k]
         if k.startswith("observation.images.") and not k.endswith("_padding_mask") and torch.is_tensor(v) and v.ndim in (4, 5):
             shape = v.shape
-            x = _jitter(v.reshape(-1, *shape[-3:]).float(), INVAR_JITTER)
+            x = v.reshape(-1, *shape[-3:]).float()
+            x = _randconv(x) if INVAR_VIEW == "randconv" else _jitter(x, INVAR_JITTER)
             b2[k] = x.reshape(shape).to(v.dtype)
     images, img_masks = policy.prepare_images(b2)
     state = policy.prepare_state(b2)
@@ -321,6 +328,24 @@ def invariance_loss(policy, batch, z_ref):
     out, _ = m.augur_prefix_only(pe, pp, pa)
     z2 = fs.predict(out[:, fs._q0: fs._q0 + fs.k])
     return ((z2 - z_ref[:n].detach().to(z2.dtype)) ** 2).mean()
+
+
+def _randconv(x):
+    """Random convolution per image (RandConv): random k x k filter mapping 3 -> 3 channels,
+    weights ~ N(0, 1/(3 k^2)), output min-max rescaled per image, then mixed with the input by
+    alpha ~ U(0, 1). x: (N, 3, H, W) in [0, 1]."""
+    import torch.nn.functional as F
+
+    out = torch.empty_like(x)
+    for i in range(x.shape[0]):
+        k = int(torch.randint(0, 4, (1,))) * 2 + 1
+        w = torch.randn(3, 3, k, k, device=x.device) * (1.0 / (3 * k * k)) ** 0.5
+        y = F.conv2d(x[i:i + 1], w, padding=k // 2)
+        lo, hi = y.amin(), y.amax()
+        y = (y - lo) / (hi - lo + 1e-6)
+        a = torch.rand(1, device=x.device)
+        out[i] = (a * x[i:i + 1] + (1 - a) * y)[0]
+    return out.clamp(0, 1)
 
 
 def lora_drift(policy):
@@ -348,7 +373,8 @@ def drift_from_file(path, scale):
 
 def remedy_info():
     return {"fs_detach": FS_DETACH, "drift_frac": DRIFT_FRAC, "drift_ref": DRIFT_REF or None,
-            "drift_lambda": _FS.get("drift_lambda"), "invar_w": INVAR_W, "invar_frac": INVAR_FRAC if INVAR_W > 0 else None}
+            "drift_lambda": _FS.get("drift_lambda"), "invar_w": INVAR_W, "invar_frac": INVAR_FRAC if INVAR_W > 0 else None,
+            "invar_view": INVAR_VIEW if INVAR_W > 0 else None}
 
 
 def foresight_targets(index):

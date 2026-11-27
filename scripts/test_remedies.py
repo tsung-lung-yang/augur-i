@@ -183,6 +183,20 @@ qk = [n for n in g_inv if n.endswith("augur.queries")]
 neq, w = same(g_inv, g_reg, qk, tol=1e-6)
 check("invariance changes query grads", not neq, f"rel diff {w:.1e}")
 
+print("\n=== invariance, randconv view: t3-tr", flush=True)
+TA.INVAR_VIEW = "randconv"
+x = torch.rand(3, 3, 32, 32)
+y = TA._randconv(x)
+check("randconv keeps shape and range", y.shape == x.shape and float(y.min()) >= 0 and float(y.max()) <= 1)
+check("randconv changes the image", float((y - x).abs().mean()) > 1e-3)
+pol = reset("t3", "tr", invar=1.0)
+l_rc, d_rc, g_rc = step(pol)
+inv = d_rc.get("invar_loss", float("nan"))
+check("randconv invariance loss logged and > 0", inv > 0, f"{inv:.5f}")
+check("loss = registered + lambda * w * invariance (randconv)", abs((l_rc - l_reg) - 0.1 * inv) < 1e-4,
+      f"diff {l_rc - l_reg:.6f} vs {0.1 * inv:.6f}")
+TA.INVAR_VIEW = "jitter"
+
 # ---------------------------------------------------------------------------- 3
 for target in ("none", "t3"):
     print(f"\n=== drift: {target}", flush=True)

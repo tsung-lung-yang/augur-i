@@ -4,6 +4,7 @@ Screening only: dev split (pilot list, LIBERO-Plus 420 episodes; PRO Position is
 skipped), single seed, compared with T0 of the same seed on the same episodes (pilot results).
 One job at a time. Order (most important first):
   0. log008_committed: refuses to go on unless the formal LOG-008 (English and Chinese) is committed
+     eval_t0_s2_dev: T0 seed 2 on the dev list (reference = mean of T0 seeds 0, 1, 2)
   1. weight-space, no training:
        w_sim            CPU: expert-weight similarity between runs (shared initialisation check)
        w_interp_t3tr_s0_a{30,50,70}   T3-TR s0 moved toward T0 s0 (weight on T0 = 0.3 / 0.5 / 0.7)
@@ -14,6 +15,7 @@ One job at a time. Order (most important first):
        m_invar_t3tr_s0    appearance-invariant foresight (AUGUR_INVAR=1.0)
        m_drift_t3tr_s0    drift penalty (AUGUR_DRIFT=0.1, reference T3-TR s0)
        m_detach_t3tt_s0   foresight does not update the backbone, in TT mode (AUGUR_FS_DETACH=1)
+       m_invarrc_t3tr_s0  appearance-invariant foresight with a random-convolution view (textures too)
      each followed by its dev evaluation.
 Seed-1 replications and diagnosis-driven new versions are appended later (LOG-008 rules), with
 `--append`.
@@ -96,6 +98,12 @@ GATE = add("log008_committed", None,
            "&& git log -1 --format='%h %cd' -- log/ > runs/queue/pilot2/log008.ok",
            "runs/queue/pilot2/log008.ok")
 T0 = [ckpt(run("t0", s)) for s in (0, 1, 2)]
+# T0 seed 2 on the dev list, so that candidates are compared with the mean of three T0 seeds
+# (LOG-008 Section 3b, A1: seed noise dominates single-seed screening)
+_o = "runs/eval/pilot/t0_s2/plus"
+_c = f"python scripts/eval_plan.py --policy {T0[2]} --phase pilot --batch 8 --out {_o}"
+add("eval_t0_s2_dev", "augur-plus", _c, f"{_o}/results.csv", [GATE], env=EVAL_ENV, clean=_o,
+    retry_cmd=_c.replace("--batch 8", "--batch 4"))
 sim = add("w_sim", "augur",
           f"mkdir -p runs/pilot2 && python scripts/weight_similarity.py {T0[0]} {T0[1]} {T0[2]} "
           f"{ckpt(run('t3_tr', 0))} {ckpt(run('t3_r', 0))} > runs/pilot2/weight_similarity.txt",
@@ -109,6 +117,7 @@ remedy("m_invar_t3tr_s0", "t3_tr", 0, {"AUGUR_INVAR": "1.0"}, [GATE])
 remedy("m_drift_t3tr_s0", "t3_tr", 0,
        {"AUGUR_DRIFT": "0.1", "AUGUR_DRIFT_REF": f"{ckpt(run('t3_tr', 0))}/augur_lora.safetensors"}, [GATE])
 remedy("m_detach_t3tt_s0", "t3_tt", 0, {"AUGUR_FS_DETACH": "1"}, [GATE])
+remedy("m_invarrc_t3tr_s0", "t3_tr", 0, {"AUGUR_INVAR": "1.0", "AUGUR_INVAR_VIEW": "randconv"}, [GATE])
 
 Path(args.out).parent.mkdir(parents=True, exist_ok=True)
 with open(args.out, "w") as f:
