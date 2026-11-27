@@ -86,7 +86,7 @@ def seeds_of(c):
     return [s for s in SEEDS if (c, s) in runs]
 
 
-SUITES = sorted({k[0] for a in keys for k in keys[a]})
+SUITES = sorted({k[0] for a in PLUS if a in keys for k in keys[a]})
 
 
 def vanilla(c, s):
@@ -120,10 +120,12 @@ def parse_step(x):
 
 def train_log(c, s):
     """(mean loss, mean grad norm) over the last --last steps, or None. T0 s0 came from the curve run."""
-    names = [f"train_{c}_s{s}.log"] + (["train_t0_curve_s0.log", "t0_curve.log"] if (c, s) == ("t0", 0) else [])
-    for d in args.logdirs.split(","):
-        for n in names:
-            f = os.path.join(d, n)
+    import glob
+    files = [os.path.join(d, f"train_{c}_s{s}.log") for d in args.logdirs.split(",")]
+    if (c, s) == ("t0", 0):  # the T0 learning-curve run (LOG-004) was started outside the queues
+        files += sorted(glob.glob("runs/train/t0_curve_s0/*.log") + glob.glob("runs/queue/logs/*t0_curve*.log")
+                        + glob.glob("runs/*t0_curve*.log") + glob.glob("runs/logs/*t0_curve*.log"))
+    for f in files:
             if not os.path.exists(f):
                 continue
             pts = []

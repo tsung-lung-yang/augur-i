@@ -31,6 +31,21 @@ Environment variables (defaults are the registered settings):
   AUGUR_LAMBDA       foresight loss weight, default 0.1
   AUGUR_INIT         foresight pretraining checkpoint (final.pt), default none
   AUGUR_CACHE        foresight cache directory, default ~/augur/data/foresight_cache
+Remedy switches (LOG-008, C-line round 1; all off by default, so registered conditions are unchanged):
+  AUGUR_FS_DETACH    1 = the foresight loss does not update the backbone LoRA ("no backbone update
+                     from foresight"); queries, head and TT conditioning still learn from it, and the
+                     action loss still updates LoRA as usual
+  AUGUR_DRIFT        drift penalty strength as a fraction (e.g. 0.1): adds lambda_d * D, where
+                     D = sum over LoRA projections of ||scale * B @ A||_F^2 (the backbone change), and
+                     lambda_d = AUGUR_DRIFT * AUGUR_DRIFT_LREF / D_ref, D_ref = D of the reference run
+                     AUGUR_DRIFT_REF (its augur_lora.safetensors). So at the reference run's final drift
+                     the penalty equals AUGUR_DRIFT x the reference action loss.
+  AUGUR_DRIFT_REF    augur_lora.safetensors of the reference run (T3-TR seed 0)
+  AUGUR_DRIFT_LREF   reference final training loss, default 0.364 (T3-TR seed 0, last 2,000 steps)
+  AUGUR_INVAR        appearance-invariance weight (e.g. 1.0): adds lambda * w * MSE(z_hat(view 2),
+                     stop-grad z_hat), view 2 = the same samples with an extra strong colour jitter
+                     (brightness/contrast/saturation 0.5, hue 0.1; no shift), on the first
+                     AUGUR_INVAR_FRAC (default 0.5) of the batch
 All other arguments are lerobot-train arguments, e.g.
   python scripts/train_augur.py --policy.type=smolvla --policy.load_vlm_weights=true \
     --policy.push_to_hub=false --policy.use_amp=true --dataset.repo_id=lerobot/libero \
@@ -73,7 +88,15 @@ FS_K = int(os.environ.get("AUGUR_K", "4"))
 FS_LAMBDA = float(os.environ.get("AUGUR_LAMBDA", "0.1"))
 FS_INIT = os.environ.get("AUGUR_INIT", "")
 FS_CACHE = os.path.expanduser(os.environ.get("AUGUR_CACHE", "~/augur/data/foresight_cache"))
+FS_DETACH = os.environ.get("AUGUR_FS_DETACH", "0") == "1"
+DRIFT_FRAC = float(os.environ.get("AUGUR_DRIFT", "0"))
+DRIFT_REF = os.environ.get("AUGUR_DRIFT_REF", "")
+DRIFT_LREF = float(os.environ.get("AUGUR_DRIFT_LREF", "0.364"))
+INVAR_W = float(os.environ.get("AUGUR_INVAR", "0"))
+INVAR_FRAC = float(os.environ.get("AUGUR_INVAR_FRAC", "0.5"))
+INVAR_JITTER = dict(brightness=0.5, contrast=0.5, saturation=0.5, hue=0.1)
 assert FS_TARGET in ("none", "t2", "t3", "t5") and FS_MODE in ("tr", "tt")
+assert not (FS_TARGET == "none" and (FS_DETACH or INVAR_W > 0)), "detach / invariance need a foresight target"
 _FS = {}  # runtime state of the foresight module: fs, reader arrays
 
 
@@ -127,7 +150,8 @@ def _save_merged(self, save_directory, state_dict=None):
     sd = {k: v.detach().contiguous() for k, v in sd.items()}
     type(self)._save_pretrained(self, save_directory, state_dict=sd)
     info = {"aug": AUG_NAME, "aug_params": AUG, "lora_r": LORA_R, "lora_alpha": LORA_ALPHA,
-            "lora_targets": LORA_TARGETS, "lora_merged": True, "target": "none"}
+            "lora_targets": LORA_TARGETS, "lora_merged": True, "target": "none",
+            "remedy": remedy_info()}
     if "fs" in _FS:
         import augur_foresight as AF
 
@@ -237,15 +261,94 @@ def setup_foresight(policy):
         if not self.training or "augur_index" not in batch:
             return loss, d
         tgt, valid = foresight_targets(batch["augur_index"])
+        z_hat = fs.last_pred
         fl = AF.foresight_loss(fs, tgt, valid)
+        aux = FS_LAMBDA * fl
         with torch.no_grad():
-            fe = AF.foresight_error(fs.last_pred, tgt)
+            fe = AF.foresight_error(z_hat, tgt)
             d["foresight_loss"] = float(fl)
             d["foresight_err"] = float(fe[valid].mean()) if bool(valid.any()) else float("nan")
-        return loss + FS_LAMBDA * fl, d
+        if INVAR_W > 0:
+            inv = invariance_loss(self, batch, z_hat)
+            aux = aux + FS_LAMBDA * INVAR_W * inv
+            d["invar_loss"] = float(inv.detach())
+        if FS_DETACH and torch.is_grad_enabled():
+            # remove the foresight terms' gradient from LoRA: compute it now, subtract it in the
+            # parameter hooks when the full backward reaches LoRA (registered in setup_foresight)
+            ps = _FS["lora_list"]
+            gs = torch.autograd.grad(aux, ps, retain_graph=True, allow_unused=True)
+            _FS["sub"] = {id(p): g.detach() for p, g in zip(ps, gs) if g is not None}
+        return loss + aux, d
 
     policy.forward = types.MethodType(forward_with_foresight, policy)
+    if FS_DETACH:
+        _FS["lora_list"] = [p for n, p in policy.named_parameters() if ".lora_" in n and p.requires_grad]
+        _FS["sub"] = {}
+
+        def _make_hook(p):
+            def hook(grad):
+                g = _FS["sub"].pop(id(p), None)
+                return grad if g is None else grad - g.to(grad.dtype)
+            return hook
+
+        for p in _FS["lora_list"]:
+            p.register_hook(_make_hook(p))
+        msg += "; remedy: foresight does not update LoRA"
+    if INVAR_W > 0:
+        msg += f"; remedy: appearance invariance w={INVAR_W} on {INVAR_FRAC:.0%} of the batch"
     return fs, msg
+
+
+def invariance_loss(policy, batch, z_ref):
+    """MSE between foresight predictions of an extra appearance-jittered view and the (stop-grad)
+    predictions of the training view, on the first INVAR_FRAC of the batch (LOG-008)."""
+    from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
+
+    fs = _FS["fs"]
+    b = batch["observation.state"].shape[0]
+    n = max(1, int(round(b * INVAR_FRAC)))
+    b2 = {k: (v[:n] if torch.is_tensor(v) and v.ndim > 0 and v.shape[0] == b else v) for k, v in batch.items()}
+    for k in list(b2.keys()):
+        v = b2[k]
+        if k.startswith("observation.images.") and not k.endswith("_padding_mask") and torch.is_tensor(v) and v.ndim in (4, 5):
+            shape = v.shape
+            x = _jitter(v.reshape(-1, *shape[-3:]).float(), INVAR_JITTER)
+            b2[k] = x.reshape(shape).to(v.dtype)
+    images, img_masks = policy.prepare_images(b2)
+    state = policy.prepare_state(b2)
+    m = policy.model
+    pe, pp, pa = m.embed_prefix(images, img_masks, b2[OBS_LANGUAGE_TOKENS], b2[OBS_LANGUAGE_ATTENTION_MASK], state=state)
+    out, _ = m.augur_prefix_only(pe, pp, pa)
+    z2 = fs.predict(out[:, fs._q0: fs._q0 + fs.k])
+    return ((z2 - z_ref[:n].detach().to(z2.dtype)) ** 2).mean()
+
+
+def lora_drift(policy):
+    """D = sum over LoRA projections of ||scale * B @ A||_F^2 (differentiable)."""
+    tot = None
+    for m in policy.modules():
+        if isinstance(m, LoRALinear):
+            t = ((m.scale * (m.lora_B @ m.lora_A)) ** 2).sum()
+            tot = t if tot is None else tot + t
+    return tot
+
+
+def drift_from_file(path, scale):
+    from safetensors.torch import load_file
+
+    sd = load_file(path)
+    tot = 0.0
+    for k, a in sd.items():
+        if k.startswith("online.") and k.endswith(".lora_A"):
+            bmat = sd[k[:-len("lora_A")] + "lora_B"]
+            tot += float(((scale * (bmat.float() @ a.float())) ** 2).sum())
+    assert tot > 0, f"no online LoRA tensors in {path}"
+    return tot
+
+
+def remedy_info():
+    return {"fs_detach": FS_DETACH, "drift_frac": DRIFT_FRAC, "drift_ref": DRIFT_REF or None,
+            "drift_lambda": _FS.get("drift_lambda"), "invar_w": INVAR_W, "invar_frac": INVAR_FRAC if INVAR_W > 0 else None}
 
 
 def foresight_targets(index):
@@ -261,6 +364,27 @@ def foresight_targets(index):
     else:
         tgt = AF.standardise(fs, torch.from_numpy(np.array(rd["arr"][rows])).to(dev))
     return tgt, valid
+
+
+def setup_drift(policy):
+    assert DRIFT_REF, "AUGUR_DRIFT needs AUGUR_DRIFT_REF"
+    d_ref = drift_from_file(DRIFT_REF, LORA_ALPHA / LORA_R)
+    lam = DRIFT_FRAC * DRIFT_LREF / d_ref
+    _FS["drift_lambda"], _FS["drift_ref_value"] = lam, d_ref
+    inner = policy.forward
+
+    def forward_with_drift(*a, **k):
+        loss, d = inner(*a, **k)
+        if not policy.training:
+            return loss, d
+        dr = lora_drift(policy)
+        d["drift"] = float(dr)
+        return loss + lam * dr, d
+
+    policy.forward = forward_with_drift
+    msg = f"[augur] remedy: drift penalty lambda_d={lam:.3e} (frac {DRIFT_FRAC}, D_ref {d_ref:.4g}, L_ref {DRIFT_LREF})"
+    print(msg, flush=True)
+    logging.info(msg)
 
 
 # ----------------------------------------------------------------------------- hooks
@@ -280,6 +404,8 @@ def make_policy_with_lora(*args, **kwargs):
         n_fs = sum(p.numel() for p in fs.parameters())
         print(f"[augur] foresight {FS_TARGET}-{FS_MODE} K={FS_K} lambda={FS_LAMBDA} ({n_fs:,} params); {msg}", flush=True)
         logging.info(f"[augur] foresight {FS_TARGET}-{FS_MODE} K={FS_K} lambda={FS_LAMBDA}; {msg}")
+    if DRIFT_FRAC > 0:
+        setup_drift(policy)
     n_lora = sum(p.numel() for name, p in policy.named_parameters() if "lora_" in name)
     logging.info(f"[augur] LoRA r={LORA_R} alpha={LORA_ALPHA} on {n} VLM projections ({n_lora:,} params); aug={AUG_NAME}")
     print(f"[augur] LoRA r={LORA_R} alpha={LORA_ALPHA} on {n} VLM projections ({n_lora:,} params); aug={AUG_NAME}", flush=True)
