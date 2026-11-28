@@ -53,3 +53,7 @@ for s in SUITES + ["both"]:
     smaller = [m for m in MODELS[1:] if (m, s) in drop and drop[(m, s)] <= drop[("t0_s0", s)] - 10]
     print(f"  {s:15s} T0 drop {drop[('t0_s0', s)]:.1f}; smaller by >= 10: {smaller or 'none'}"
           f" -> {'supported' if len(smaller) >= 2 else 'not supported'}")
+
+import json  # noqa: E402
+
+json.dump({"drop": {f"{m}|{s}": v for (m, s), v in drop.items()}}, open("runs/eval/lang/summary.json", "w"), indent=1)

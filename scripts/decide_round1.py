@@ -46,6 +46,7 @@ args = p.parse_args()
 REPO = Path(__file__).resolve().parent.parent
 os.chdir(REPO)
 ALLOC = Path("runs/pilot2/allocation.json")
+CAND_F = Path("runs/pilot2/candidate.json")
 SLOTS = Path("runs/pilot2/slots")
 PLUS = ["Background Textures", "Camera Viewpoints", "Language Instructions", "Light Conditions",
         "Objects Layout", "Robot Initial States", "Sensor Noise"]
@@ -86,6 +87,24 @@ def screening():
         keys = sorted(set(d).intersection(*[set(x) for x in t0]))
         out[c] = plus(d, keys) - np.mean([plus(x, keys) for x in t0])
     return out
+
+
+def gain(name):
+    """dev Plus mean of runs/eval/pilot2/<name> minus the mean of the T0 dev seeds (common episodes)."""
+    t0 = [d for d in (load(f"runs/eval/pilot/t0_s{s}/plus/results.csv") for s in (0, 1, 2)) if d]
+    d = load(f"runs/eval/pilot2/{name}/plus/results.csv")
+    if d is None or not t0:
+        return None
+    keys = sorted(set(d).intersection(*[set(x) for x in t0]))
+    return plus(d, keys) - np.mean([plus(x, keys) for x in t0])
+
+
+def vs_start(name, start):
+    d, st = load(f"runs/eval/pilot2/{name}/plus/results.csv"), load(f"runs/eval/pilot/{start}/plus/results.csv")
+    if d is None or st is None:
+        return None
+    keys = sorted(set(d) & set(st))
+    return plus(d, keys) - plus(st, keys)
 
 
 def d_signal(shuffles=1000):
@@ -138,6 +157,15 @@ def decide():
     sc = screening()
     adv = sorted([c for c, g in sc.items() if g >= 3], key=lambda c: -sc[c])
     items = [i for i in (seed1_item(c) for c in adv) if i]
+    # LOG-012: the LOG-011 candidate (rules 1-2 by choose_candidate.py, rule 3 here) comes next
+    cand = json.load(open(CAND_F)) if CAND_F.exists() else {"item": None}
+    cand_item, cand_rule = cand.get("item"), cand.get("rule")
+    if cand_item is None:
+        dt, dr = vs_start("m_detach_t3tt_s0", "t3_tt_s0"), vs_start("m_drift_t3tr_s0", "t3_tr_s0")
+        if (dt is not None and dt >= 2) or (dr is not None and dr >= 2):
+            cand_item, cand_rule = "c1_pcgrad_t3tr_s0", 3
+    if cand_item:
+        items.append(cand_item)
     ex, cons = d_signal()
     if ex > 2 and cons >= 0.5:
         items.append("d1_gate_t3tt_s0")
@@ -145,6 +173,7 @@ def decide():
     reason = (f"advancing at seed 0 (>= +3 vs T0 mean): {[(c, round(float(sc[c]), 1)) for c in adv] or 'none'}; "
               f"D-line signal: mean excess {ex:+.2f}, consistent pairs {cons:.0%} -> "
               f"{'d1_gate allocated' if 'd1_gate_t3tt_s0' in items else 'no d1_gate'}")
+    reason += f"; LOG-011 candidate: {cand_item or 'none'} (rule {cand_rule})"
     return {"decided": time.strftime("%Y-%m-%d %H:%M"), "screening": {c: round(float(g), 2) for c, g in sc.items()},
             "missing": [c for c in ROUND1 if c not in sc], "d_excess": round(ex, 2), "d_consistent": round(cons, 2),
             "items": items, "reason": reason}
@@ -216,23 +245,23 @@ def execute(item):
         out = train(item, 1, "t3", mode, extra)
         dev_eval(item, ckpt(out))
         return
-    if item == "d1_gate_t3tt_s0":
-        out = train(item, 0, "t3", "tt", {"AUGUR_GATE": "1", "AUGUR_COND_DROPOUT": "0.5"})
-    elif item == "c1_pcgrad_t3tr_s0":
-        out = train(item, 0, "t3", "tr", {"AUGUR_PCGRAD": "1"})
-    elif item == "c3_langc_t3tr_s0":
-        out = train(item, 0, "t3", "tr", {"AUGUR_LANG_CONTRAST": "1.0"})
-    elif item == "c4_unc_t3tt_s0":
-        out = train(item, 0, "t3", "tt", {"AUGUR_UNC": "1.0"})
-    elif item == "c5_dose_t3tr_s0":
-        out = train(item, 0, "t3", "tr", {"AUGUR_LAMBDA": "0.03"})
-    elif item == "c6_horizon_t3tt_s0":
-        if not os.path.exists(os.path.join(C, "libero_future_h5.npy")):
-            run(conda("augur", f"python scripts/make_horizon_cache.py --cache {C} --h 5"))
-        out = train(item, 0, "t3", "tt", {"AUGUR_HORIZON": "5"})
-    else:
+    base, seed = item.rsplit("_s", 1)
+    if base not in VERSIONS or seed not in ("0", "1"):
         sys.exit(f"unknown item {item}")
+    mode, extra = VERSIONS[base]
+    if base == "c6_horizon_t3tt" and not os.path.exists(os.path.join(C, "libero_future_h5.npy")):
+        run(conda("augur", f"python scripts/make_horizon_cache.py --cache {C} --h 5"))
+    out = train(item, int(seed), "t3", mode, extra)
     dev_eval(item, ckpt(out))
+
+
+# named versions (seed 0 or 1): mode and switches
+VERSIONS = {"d1_gate_t3tt": ("tt", {"AUGUR_GATE": "1", "AUGUR_COND_DROPOUT": "0.5"}),
+            "c1_pcgrad_t3tr": ("tr", {"AUGUR_PCGRAD": "1"}),
+            "c3_langc_t3tr": ("tr", {"AUGUR_LANG_CONTRAST": "1.0"}),
+            "c4_unc_t3tt": ("tt", {"AUGUR_UNC": "1.0"}),
+            "c5_dose_t3tr": ("tr", {"AUGUR_LAMBDA": "0.03"}),
+            "c6_horizon_t3tt": ("tt", {"AUGUR_HORIZON": "5"})}
 
 
 CANDIDATES = ("c1_pcgrad_t3tr_s0", "c3_langc_t3tr_s0", "c4_unc_t3tt_s0")
@@ -272,10 +301,25 @@ print(f"allocation ({alloc['decided']}): {alloc['items']}\n  {alloc['reason']}",
 if alloc["missing"]:
     print(f"  note: round-1 results missing at decision time: {alloc['missing']}", flush=True)
 marker = SLOTS / f"slot{args.slot}.done"
-if args.slot > len(alloc["items"]):
-    marker.write_text(f"{time.strftime('%Y-%m-%d %H:%M')} nothing allocated\n")
-    print(f"slot {args.slot}: nothing allocated", flush=True)
-    sys.exit(0)
+while len(alloc["items"]) < args.slot:
+    alloc["items"].append(None)
+# LOG-012: before slot k >= 2 runs, a named version that ran in an earlier slot and scored >= +3 over
+# the T0 mean at seed 0 gets its seed-1 replication here, unless this slot holds a seed-1 replication
+if args.slot >= 2 and not (alloc["items"][args.slot - 1] or "").count("_s1"):
+    done_items = [alloc["items"][j] for j in range(args.slot - 1) if (SLOTS / f"slot{j + 1}.done").exists()]
+    for x in done_items:
+        if not x or not x.endswith("_s0") or x.rsplit("_s", 1)[0] not in VERSIONS:
+            continue
+        x1 = x[:-1] + "1"
+        g0 = gain(x)
+        if g0 is not None and g0 >= 3 and x1 not in alloc["items"]:
+            old = alloc["items"][args.slot - 1]
+            alloc["items"].insert(args.slot - 1, x1)  # the rest moves one slot later, order kept
+            alloc.setdefault("dynamic", []).append({"slot": args.slot, "old": old, "new": x1, "seed0_gain": round(float(g0), 2),
+                                                    "time": time.strftime("%Y-%m-%d %H:%M")})
+            json.dump(alloc, open(ALLOC, "w"), indent=1)
+            print(f"slot {args.slot}: {old} -> {x1} ({x} scored {g0:+.1f} at seed 0; LOG-012)", flush=True)
+            break
 item = alloc["items"][args.slot - 1]
 if item is None:
     marker.write_text(f"{time.strftime('%Y-%m-%d %H:%M')} nothing allocated\n")

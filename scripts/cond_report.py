@@ -26,6 +26,7 @@ p = argparse.ArgumentParser()
 p.add_argument("--targets", default="t2,t3,t5")
 p.add_argument("--root", default="runs/eval/cond")
 args = p.parse_args()
+SUMMARY = {}  # per target: E3a, E3b, E4 booleans -> <root>/summary.json (read by choose_candidate.py)
 PLUS = ["Background Textures", "Camera Viewpoints", "Language Instructions", "Light Conditions",
         "Objects Layout", "Robot Initial States", "Sensor Noise"]
 SH = dict(zip(PLUS, ["Backgr", "Camera", "Lang", "Light", "Layout", "Init", "Noise"]))
@@ -89,6 +90,7 @@ for t in args.targets.split(","):
         print("  not evaluated yet")
         continue
     eps, miss = got
+    SUMMARY[t] = {"E3a": False, "E3b": False, "E4": False}
     eps = [e for e in eps if not np.isnan(e["err_early"])]
     print(f"{len(eps)} episodes with errors ({miss} without a log)")
     tt_pilot = load(f"runs/eval/pilot/{t}_tt_s0/plus/results.csv")
@@ -120,6 +122,7 @@ for t in args.targets.split(","):
         print(f"\nE3 (a) initial-state minus other axes (err_early): {diff:+.4f} [{np.percentile(bd, 2.5):+.4f}, "
               f"{np.percentile(bd, 97.5):+.4f}]; initial-state rank {rank.index(INIT) + 1}/7 -> "
               f"{'holds' if np.percentile(bd, 2.5) > 0 else 'not shown'}")
+        SUMMARY[t]["E3a"] = bool(np.percentile(bd, 2.5) > 0)
     # E3 (b)
     if tr:
         g = [e for e in eps if e["axis"] == INIT and e["key"] in tr]
@@ -132,6 +135,7 @@ for t in args.targets.split(","):
             print(f"E3 (b) initial-state axis, err_early above vs below median: TT-fail-TR-success "
                   f"{harm(hi):.1f}% vs {harm(lo):.1f}%; TT - TR {d(hi):+.1f} vs {d(lo):+.1f} -> "
                   f"{'holds' if harm(hi) > harm(lo) else 'not shown'} (n {len(hi)}, {len(lo)})")
+            SUMMARY[t]["E3b"] = bool(harm(hi) > harm(lo))
     else:
         print("E3 (b) no TR dev run for this target (compared with T0 below only)")
     # E3 (c)
@@ -152,6 +156,7 @@ for t in args.targets.split(","):
         lo95, hi95 = boot(low)
         print(f"E4 lowest-error half: TT - TR {100 * np.mean(low):+.1f} [{100 * lo95:+.1f}, {100 * hi95:+.1f}] "
               f"(highest-error half {100 * np.mean(high):+.1f}) -> {'holds (>= -1)' if 100 * np.mean(low) >= -1 else 'not shown'}")
+        SUMMARY[t]["E4"] = bool(100 * np.mean(low) >= -1)
     if t0s:
         g = [e for e in eps if all(e["key"] in d for d in t0s)]
         med = np.median([e["err_early"] for e in g])
@@ -162,3 +167,8 @@ for t in args.targets.split(","):
     s0 = [e["err_early"] for e in eps if e["succ"] == 0]
     if s1 and s0:
         print(f"err_early in successful vs failed TT episodes: {np.mean(s1):.4f} vs {np.mean(s0):.4f}")
+
+import json  # noqa: E402
+
+os.makedirs(args.root, exist_ok=True)
+json.dump(SUMMARY, open(f"{args.root}/summary.json", "w"), indent=1)

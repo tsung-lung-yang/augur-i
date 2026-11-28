@@ -37,6 +37,9 @@ CONDS = ["own", "true", "shuffled", "off"]
 
 
 def report():
+    import json
+
+    summ = {}
     for t in ("t2", "t3", "t5"):
         f = f"runs/o1/{t}_tt_s0/o1.csv"
         print(f"\n=== O1 {t.upper()}-TT seed 0 ===")
@@ -64,11 +67,15 @@ def report():
         print(f"prediction (a) true lowers action error by >= 10% (T2, T3): {rel:+.1f}% -> "
               f"{'holds' if rel >= 10 else 'not shown'}")
         print(f"prediction (c) own better than shuffled: {'holds' if m['own'] < m['shuffled'] else 'not shown'}")
+        summ[t] = {"a": bool(rel >= 10), "c": bool(m["own"] < m["shuffled"]), "rel": float(rel), "b": False}
         if "libero_goal" in suites:
             g = {s: 100 * (mean('own', 'mse', s) - mean('true', 'mse', s)) / mean('own', 'mse', s) for s in suites}
             best = max(g, key=g.get)
             print(f"prediction (b) gain largest on libero_goal: per suite {', '.join(f'{k} {v:+.1f}%' for k, v in g.items())}"
                   f" -> {'holds' if best == 'libero_goal' else 'not shown'}")
+            summ[t]["b"] = bool(best == "libero_goal")
+    os.makedirs("runs/o1", exist_ok=True)
+    json.dump(summ, open("runs/o1/summary.json", "w"), indent=1)
 
 
 if args.report:
