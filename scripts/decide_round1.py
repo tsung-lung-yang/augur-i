@@ -40,6 +40,7 @@ p.add_argument("--slot", type=int)
 p.add_argument("--show", action="store_true")
 p.add_argument("--override", nargs=2, metavar=("SLOT", "ITEM"))
 p.add_argument("--log", default=None, help="the log that registers the override item")
+p.add_argument("--cslot", type=int, choices=(1, 2), help="LOG-013 early candidate slot: 1 = seed 0, 2 = seed 1 if seed 0 >= +3")
 p.add_argument("--S", type=int, default=30000)
 p.add_argument("--cache", default="~/augur/data/foresight_cache")
 args = p.parse_args()
@@ -164,8 +165,8 @@ def decide():
         dt, dr = vs_start("m_detach_t3tt_s0", "t3_tt_s0"), vs_start("m_drift_t3tr_s0", "t3_tr_s0")
         if (dt is not None and dt >= 2) or (dr is not None and dr >= 2):
             cand_item, cand_rule = "c1_pcgrad_t3tr_s0", 3
-    if cand_item:
-        items.append(cand_item)
+    if cand_item and not os.path.exists(f"runs/eval/pilot2/{cand_item}/plus/results.csv"):
+        items.append(cand_item)  # not run in the early candidate slots (LOG-013)
     ex, cons = d_signal()
     if ex > 2 and cons >= 0.5:
         items.append("d1_gate_t3tt_s0")
@@ -290,6 +291,28 @@ if args.override:
     json.dump(alloc, open(ALLOC, "w"), indent=1)
     print(f"slot {k}: {old} -> {new} ({args.log})")
     sys.exit(0)
+if args.cslot:
+    cdir = Path("runs/pilot2/cslots")
+    cdir.mkdir(parents=True, exist_ok=True)
+    mk = cdir / f"cslot{args.cslot}.done"
+    cand = json.load(open(CAND_F)) if CAND_F.exists() else {"item": None}
+    it = cand.get("item")
+    if not it:
+        mk.write_text(f"{time.strftime('%Y-%m-%d %H:%M')} no candidate from LOG-011 rules 1-2\n")
+        print(f"cslot {args.cslot}: no candidate (rules 1-2 selected nothing); rule 3 is applied at slot 1", flush=True)
+        sys.exit(0)
+    if args.cslot == 2:
+        g0 = gain(it)
+        if g0 is None or g0 < 3:
+            mk.write_text(f"{time.strftime('%Y-%m-%d %H:%M')} {it} seed 0 {g0}: below +3, seed 1 not run\n")
+            print(f"cslot 2: {it} seed 0 = {g0}: below +3 over the T0 mean, seed 1 not run", flush=True)
+            sys.exit(0)
+        it = it[:-1] + "1"
+    print(f"cslot {args.cslot}: {it} (LOG-011 rule {cand.get('rule')}; LOG-013)", flush=True)
+    execute(it)
+    mk.write_text(f"{time.strftime('%Y-%m-%d %H:%M')} {it}\n")
+    print(f"cslot {args.cslot}: {it} finished", flush=True)
+    sys.exit(0)
 assert args.slot and args.slot >= 1, "--slot k"
 SLOTS.mkdir(parents=True, exist_ok=True)
 if ALLOC.exists():
@@ -307,12 +330,14 @@ while len(alloc["items"]) < args.slot:
 # the T0 mean at seed 0 gets its seed-1 replication here, unless this slot holds a seed-1 replication
 if args.slot >= 2 and not (alloc["items"][args.slot - 1] or "").count("_s1"):
     done_items = [alloc["items"][j] for j in range(args.slot - 1) if (SLOTS / f"slot{j + 1}.done").exists()]
-    for x in done_items:
-        if not x or not x.endswith("_s0") or x.rsplit("_s", 1)[0] not in VERSIONS:
-            continue
-        x1 = x[:-1] + "1"
+    named = [x for x in done_items if x and x.endswith("_s0") and x.rsplit("_s", 1)[0] in VERSIONS]
+    # LOG-013: round-1 candidates evaluated after slot 1 decided (weight space) are checked too
+    late = sorted([c for c in ROUND1 if c not in alloc.get("screening", {}) and gain(c) is not None and seed1_item(c)],
+                  key=lambda c: -gain(c))
+    for x in named + late:
+        x1 = x[:-1] + "1" if x in named else seed1_item(x)
         g0 = gain(x)
-        if g0 is not None and g0 >= 3 and x1 not in alloc["items"]:
+        if g0 is not None and g0 >= 3 and x1 not in alloc["items"] and not os.path.exists(f"runs/eval/pilot2/{x1}/plus/results.csv"):
             old = alloc["items"][args.slot - 1]
             alloc["items"].insert(args.slot - 1, x1)  # the rest moves one slot later, order kept
             alloc.setdefault("dynamic", []).append({"slot": args.slot, "old": old, "new": x1, "seed0_gain": round(float(g0), 2),
