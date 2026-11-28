@@ -55,12 +55,19 @@ repo = Path(__file__).resolve().parent.parent
 qfile = Path(args.queue)
 qdir = qfile.parent
 (qdir / "logs").mkdir(parents=True, exist_ok=True)
-jobs = [json.loads(line) for line in open(qfile) if line.strip()]
-names = [j["name"] for j in jobs]
-assert len(names) == len(set(names)), "duplicate job names"
-for j in jobs:
-    for a in j.get("after", []):
-        assert a in names[:names.index(j["name"])], f"{j['name']}: 'after' job {a} is not earlier in the queue"
+
+
+def load_jobs():
+    js = [json.loads(line) for line in open(qfile) if line.strip()]
+    ns = [j["name"] for j in js]
+    assert len(ns) == len(set(ns)), "duplicate job names"
+    for j in js:
+        for a in j.get("after", []):
+            assert a in ns[:ns.index(j["name"])], f"{j['name']}: 'after' job {a} is not earlier in the queue"
+    return js
+
+
+jobs = load_jobs()
 
 lock = qdir / "runner.lock"
 if not args.dry_run:
@@ -156,8 +163,31 @@ try:
         assert Path(conda_sh).exists(), f"cannot find {conda_sh}"
     bad = set()  # failed or skipped in this run
     max_att = 1 + (args.retries if args.keep_going else 0)
-    for j in jobs:
+    processed = set()
+
+    def next_job():
+        """The queue file is re-read before every job, so jobs appended or inserted while the
+        runner works are picked up in file order (a dry run lists the file once)."""
+        global jobs
+        if not args.dry_run:
+            jobs = load_jobs()
+        for jj in jobs:
+            if jj["name"] not in processed:
+                return jj
+        return None
+
+    stopped = False
+    while True:
+        j = next_job()
+        if j is None:
+            break
         name = j["name"]
+        processed.add(name)
+        if j.get("conda") and conda_sh is None and not args.dry_run:
+            exe = os.environ.get("CONDA_EXE")
+            base = str(Path(exe).resolve().parent.parent) if exe else \
+                subprocess.run(["conda", "info", "--base"], capture_output=True, text=True).stdout.strip()
+            conda_sh = base + "/etc/profile.d/conda.sh"
         if args.only and not name.startswith(args.only):
             continue
         done = repo / j["done"]
@@ -219,10 +249,10 @@ try:
                 status.flush()
         if args.stop_after and name == args.stop_after:
             print("stop_after reached", flush=True)
+            stopped = True
             break
-    else:
-        if not args.dry_run:
-            (qdir / "finished").write_text(f"{stamp()} failed/skipped: {sorted(bad)}\n")
+    if not stopped and not args.dry_run:
+        (qdir / "finished").write_text(f"{stamp()} failed/skipped: {sorted(bad)}\n")
     print(f"[{stamp()}] queue finished" + (f"; failed or skipped: {', '.join(sorted(bad))}" if bad else ""),
           flush=True)
 finally:

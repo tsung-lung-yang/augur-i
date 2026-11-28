@@ -15,6 +15,8 @@ Environment variables:
   episodes get success = NaN; the remaining chunks still run.
   AUGUR_DIAG_LANG    diagnostics only: replace every sub-env's instruction with
                      this string. Never set in registered evaluations.
+  AUGUR_FS_LOG       analysis only (LOG-010): directory for the per-rollout imagination-error
+                     logs of scripts/fs_log.py (foresight checkpoints only; actions unchanged).
 Foresight checkpoints (augur_train.json names a target, LOG-005): the foresight module is
 installed on the loaded policy and its weights loaded from augur.safetensors; checkpoints
 without one (T0) are evaluated exactly as before.
@@ -80,12 +82,14 @@ def create_mixed(
         if os.environ.get("AUGUR_DIAG_LANG"):
             fns = [_with_lang(f, os.environ["AUGUR_DIAG_LANG"]) for f in fns]
         out[c] = _LazyAsyncVectorEnv(fns)
+        ENV_CHUNK[id(out[c])] = c
     if os.environ.get("AUGUR_DIAG_LANG"):
         print(f"[eval_mixed] DIAGNOSTIC instruction override: {os.environ['AUGUR_DIAG_LANG']!r}")
     print(f"[eval_mixed] {suite_name}: {len(spec)} sub-envs in {len(out)} chunks of {n_envs}")
     return {suite_name: out}
 
 
+ENV_CHUNK = {}  # id(vector env) -> chunk index (fs_log names its files by chunk)
 L.create_libero_envs = create_mixed
 
 # LIBERO-PRO suites (libero_<suite>_<axis>) keep the step limit of their base suite, as LIBERO-Plus
@@ -155,6 +159,10 @@ def _make_policy_augur(*args, **kwargs):
         fs = AF.load_for_eval(policy, path)
         if fs is not None:
             print(f"[eval_mixed] foresight module installed: {fs.target}-{fs.mode} K={fs.k}", flush=True)
+        if os.environ.get("AUGUR_FS_LOG"):
+            import fs_log
+
+            fs_log.install(E, policy, path, ENV_CHUNK)
     return policy
 
 

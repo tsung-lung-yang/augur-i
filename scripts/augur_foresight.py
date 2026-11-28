@@ -36,8 +36,10 @@ TARGET_DIMS = {"t5": 32, "t2": 768}
 
 
 class Foresight(nn.Module):
-    def __init__(self, hidden: int, expert_hidden: int, target: str, mode: str, k: int = 4, ema_tau: float = 0.996):
+    def __init__(self, hidden: int, expert_hidden: int, target: str, mode: str, k: int = 4, ema_tau: float = 0.996,
+                 gated: bool = False):
         super().__init__()
+        self.gated = bool(gated) and mode == "tt"
         assert target in ("t2", "t3", "t5") and mode in ("tr", "tt")
         self.target, self.mode, self.k, self.hidden, self.ema_tau = target, mode, k, hidden, ema_tau
         d = hidden if target == "t3" else TARGET_DIMS[target]
@@ -47,10 +49,13 @@ class Foresight(nn.Module):
         if mode == "tt":
             self.cond_proj = nn.Linear(d, expert_hidden)
             self.cond_pos = nn.Parameter(torch.zeros(k, expert_hidden))
+            if self.gated:
+                self.gate = nn.Parameter(torch.zeros(1))
         self.register_buffer("tgt_mean", torch.zeros(d), persistent=True)
         self.register_buffer("tgt_std", torch.ones(d), persistent=True)
         # runtime state (not saved)
         self._cond = None
+        self._keep = None  # (B,) bool: which samples keep their conditioning tokens (None = all)
         self._q0 = None
         self.last_pred = None
         self.ema = {}
@@ -60,7 +65,21 @@ class Foresight(nn.Module):
         return self.head(h_q.float())
 
     def cond_tokens(self, z_hat, dtype):
-        return (self.cond_proj(z_hat) + self.cond_pos[None]).to(dtype)
+        t = self.cond_proj(z_hat) + self.cond_pos[None]
+        if self.gated:
+            t = t * self.gate
+        return t.to(dtype)
+
+    def set_keep(self, b, device):
+        """Per-sample keep mask for the conditioning tokens (dropout in training, TT_OFF in eval)."""
+        if self.mode != "tt":
+            self._keep = None
+        elif TT_OFF:
+            self._keep = torch.zeros(b, dtype=torch.bool, device=device)
+        elif self.training and COND_DROPOUT > 0:
+            self._keep = torch.rand(b, device=device) >= COND_DROPOUT
+        else:
+            self._keep = None
 
     # ---- EMA of the LoRA weights (target encoder for t3)
     def lora_params(self, model):
@@ -108,16 +127,29 @@ import os as _os
 # original two-pass implementation (used for T3-TT seed 0); the two are numerically equivalent
 # (scripts/test_tt_cached.py).
 TT_CACHED_TRAINING = _os.environ.get("AUGUR_TT_CACHED", "1") == "1"
+# D-line version 1 (LOG-008 Section 6-4, LOG-009): gated imagination with dropout.
+#   AUGUR_GATE=1          conditioning tokens are multiplied by a learnable scalar g, initialised at 0
+#   AUGUR_COND_DROPOUT=p  in training, each sample's conditioning tokens are masked out (attention
+#                         padding) with probability p, so the model also learns to act without them
+#   AUGUR_TT_OFF=1        evaluation only: mask the conditioning tokens for every sample (the same
+#                         model acting without imagination; a paired diagnostic)
+COND_DROPOUT = float(_os.environ.get("AUGUR_COND_DROPOUT", "0"))
+TT_OFF = _os.environ.get("AUGUR_TT_OFF", "0") == "1"
+# Analysis only (LOG-010): ZHAT_HOOK(z_hat, images) -> z_hat is called in sample_actions after the
+# foresight head, before the conditioning tokens are built (scripts/fs_log.py logs the imagination
+# error during evaluation; scripts/o1_test.py replaces z_hat by the true or a shuffled future).
+# None in every registered training and evaluation.
+ZHAT_HOOK = None
 
 
-def install(policy, target: str, mode: str, k: int = 4):
+def install(policy, target: str, mode: str, k: int = 4, gated: bool = False):
     """Attach Foresight to policy.model and patch its prefix/suffix/forward/inference."""
     import lerobot.policies.smolvla.modeling_smolvla as M
 
     m = policy.model
     vwe = m.vlm_with_expert
     hidden = vwe.config.text_config.hidden_size
-    fs = Foresight(hidden, vwe.expert_hidden_size, target, mode, k).to(next(m.parameters()).device)
+    fs = Foresight(hidden, vwe.expert_hidden_size, target, mode, k, gated=gated).to(next(m.parameters()).device)
     m.augur = fs
     orig_prefix, orig_suffix = m.embed_prefix, m.embed_suffix
     chunk = m.config.chunk_size
@@ -140,7 +172,10 @@ def install(policy, target: str, mode: str, k: int = 4):
             catt = torch.zeros(b, k, dtype=att.dtype, device=att.device)
             catt[:, 0] = 1
             embs = torch.cat([fs._cond.to(embs.dtype), embs], 1)
-            pad = torch.cat([torch.ones(b, k, dtype=pad.dtype, device=pad.device), pad], 1)
+            cpad = torch.ones(b, k, dtype=pad.dtype, device=pad.device)
+            if fs._keep is not None:
+                cpad = cpad & fs._keep[:, None].to(pad.dtype) if pad.dtype == torch.bool else cpad * fs._keep[:, None].to(pad.dtype)
+            pad = torch.cat([cpad, pad], 1)
             att = torch.cat([catt, att], 1)
         return embs, pad, att
 
@@ -165,6 +200,7 @@ def install(policy, target: str, mode: str, k: int = 4):
         prefix_embs, prefix_pad, prefix_att = m.embed_prefix(images, img_masks, lang_tokens, lang_masks, state=state)
         lp = prefix_embs.shape[1]
         z_hat = None
+        fs.set_keep(prefix_embs.shape[0], prefix_embs.device)
         if fs.mode == "tt" and TT_CACHED_TRAINING:
             # LOG-007: one prefix pass that fills the KV cache (with gradients), then the suffix
             # attends to the cached prefix -- the same computation as the full pass below
@@ -218,7 +254,10 @@ def install(policy, target: str, mode: str, k: int = 4):
         prefix_embs, prefix_pad, prefix_att = m.embed_prefix(images, img_masks, lang_tokens, lang_masks, state=state)
         p_out, cache = prefix_only(prefix_embs, prefix_pad, prefix_att)
         z_hat = fs.predict(queries_of(p_out))
+        if ZHAT_HOOK is not None:  # analysis only (LOG-010): log or replace the imagined future
+            z_hat = ZHAT_HOOK(z_hat, images)
         fs.last_pred = z_hat
+        fs.set_keep(bsize, device)
         fs._cond = fs.cond_tokens(z_hat, prefix_embs.dtype) if fs.mode == "tt" else None
         try:
             return M.euler_integrate(
@@ -321,7 +360,7 @@ def load_for_eval(policy, path):
     info = json.load(open(j))
     if info.get("target", "none") in (None, "none"):
         return None
-    fs = install(policy, info["target"], info["mode"], int(info.get("k", 4)))
+    fs = install(policy, info["target"], info["mode"], int(info.get("k", 4)), gated=bool(info.get("gated", False)))
     fs.load_state_dict(load_file(str(p / "augur.safetensors")), strict=True)
     fs.eval()
     return fs

@@ -46,6 +46,16 @@ Remedy switches (LOG-008, C-line round 1; all off by default, so registered cond
                      stop-grad z_hat), view 2 = the same samples with an extra strong colour jitter
                      (brightness/contrast/saturation 0.5, hue 0.1; no shift), on the first
                      AUGUR_INVAR_FRAC (default 0.5) of the batch
+  AUGUR_GATE         1 = gated imagination (D-line version 1, LOG-009): TT conditioning tokens are
+                     multiplied by a learnable scalar initialised at 0
+  AUGUR_COND_DROPOUT probability of masking a sample's TT conditioning tokens in training (LOG-009)
+  AUGUR_HORIZON      foresight horizon in frames: 10 (registered, 1 s) or 5 (C6 test, 0.5 s; t2/t3
+                     only; reads libero_future_h5.npy / libero_valid_h5.npy made by
+                     scripts/make_horizon_cache.py)
+  AUGUR_T0C          T0-C (LOG-003 Section 5; no foresight target): weight of an observation-consistency
+                     loss, 1 - cos between the prefix hidden states of an extra appearance-jittered view
+                     and of the training view (stop-grad), mean over prefix tokens, on the first
+                     AUGUR_INVAR_FRAC of the batch; added as weight x 0.1 (the foresight lambda scale)
   AUGUR_INVAR_VIEW   how view 2 is made: "jitter" (default, colour only) or "randconv" (random
                      convolution, Xu et al. 2021: a random k x k colour filter, k in {1,3,5,7},
                      min-max rescaled and mixed with the image by a random weight; changes
@@ -100,6 +110,13 @@ INVAR_W = float(os.environ.get("AUGUR_INVAR", "0"))
 INVAR_FRAC = float(os.environ.get("AUGUR_INVAR_FRAC", "0.5"))
 INVAR_JITTER = dict(brightness=0.5, contrast=0.5, saturation=0.5, hue=0.1)
 INVAR_VIEW = os.environ.get("AUGUR_INVAR_VIEW", "jitter")
+GATED = os.environ.get("AUGUR_GATE", "0") == "1"
+HORIZON = int(os.environ.get("AUGUR_HORIZON", "10"))
+T0C_W = float(os.environ.get("AUGUR_T0C", "0"))
+assert HORIZON in (5, 10)
+assert HORIZON == 10 or FS_TARGET in ("t2", "t3"), "AUGUR_HORIZON=5 needs a t2 or t3 target (t5 flow is cached at 1 s)"
+assert not (GATED and FS_MODE != "tt"), "AUGUR_GATE needs TT mode"
+assert not (T0C_W > 0 and FS_TARGET != "none"), "AUGUR_T0C is the no-foresight control"
 assert INVAR_VIEW in ("jitter", "randconv")
 assert FS_TARGET in ("none", "t2", "t3", "t5") and FS_MODE in ("tr", "tt")
 assert not (FS_TARGET == "none" and (FS_DETACH or INVAR_W > 0)), "detach / invariance need a foresight target"
@@ -157,7 +174,7 @@ def _save_merged(self, save_directory, state_dict=None):
     type(self)._save_pretrained(self, save_directory, state_dict=sd)
     info = {"aug": AUG_NAME, "aug_params": AUG, "lora_r": LORA_R, "lora_alpha": LORA_ALPHA,
             "lora_targets": LORA_TARGETS, "lora_merged": True, "target": "none",
-            "remedy": remedy_info()}
+            "gated": GATED, "remedy": remedy_info()}
     if "fs" in _FS:
         import augur_foresight as AF
 
@@ -231,7 +248,7 @@ def setup_foresight(policy):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import augur_foresight as AF
 
-    fs = AF.install(policy, FS_TARGET, FS_MODE, k=FS_K)
+    fs = AF.install(policy, FS_TARGET, FS_MODE, k=FS_K, gated=GATED)
     dev = next(policy.parameters()).device
     if FS_TARGET == "t5":
         st = json.load(open(os.path.join(FS_CACHE, "flow_stats.json")))["libero"]
@@ -247,15 +264,16 @@ def setup_foresight(policy):
             for n, t in ck["lora"].items():
                 named[n].copy_(t)
         res = fs.load_state_dict(ck["augur"], strict=False)
-        allowed = {"cond_proj.weight", "cond_proj.bias", "cond_pos"}
+        allowed = {"cond_proj.weight", "cond_proj.bias", "cond_pos", "gate"}
         assert set(res.missing_keys) <= allowed and not res.unexpected_keys, res
         fs.ema = {n: t.to(dev) for n, t in ck["ema"].items()} if ck["ema"] else {}
         assert ck["args"]["target"] == FS_TARGET and ck["args"]["k"] == FS_K, "pretraining target/K mismatch"
         msg = f"init {FS_INIT} (step {ck['step']}, data {ck['args']['data']})"
     if not fs.ema:
         fs.ema_init(policy.model)
-    rd = {"fut": np.load(os.path.join(FS_CACHE, "libero_future.npy")),
-          "valid": np.load(os.path.join(FS_CACHE, "libero_valid.npy"))}
+    suf = "" if HORIZON == 10 else f"_h{HORIZON}"
+    rd = {"fut": np.load(os.path.join(FS_CACHE, f"libero_future{suf}.npy")),
+          "valid": np.load(os.path.join(FS_CACHE, f"libero_valid{suf}.npy"))}
     assert (rd["fut"] >= 0).all(), "LIBERO foresight cache incomplete"
     arr_name = {"t2": "libero_dino.npy", "t3": "libero_emb.npy", "t5": "libero_flow.npy"}[FS_TARGET]
     rd["arr"] = np.load(os.path.join(FS_CACHE, arr_name), mmap_mode="r")
@@ -374,7 +392,9 @@ def drift_from_file(path, scale):
 def remedy_info():
     return {"fs_detach": FS_DETACH, "drift_frac": DRIFT_FRAC, "drift_ref": DRIFT_REF or None,
             "drift_lambda": _FS.get("drift_lambda"), "invar_w": INVAR_W, "invar_frac": INVAR_FRAC if INVAR_W > 0 else None,
-            "invar_view": INVAR_VIEW if INVAR_W > 0 else None}
+            "invar_view": INVAR_VIEW if INVAR_W > 0 else None, "gated": GATED,
+            "cond_dropout": float(os.environ.get("AUGUR_COND_DROPOUT", "0")) or None,
+            "horizon": HORIZON, "t0c_w": T0C_W or None}
 
 
 def foresight_targets(index):
@@ -390,6 +410,60 @@ def foresight_targets(index):
     else:
         tgt = AF.standardise(fs, torch.from_numpy(np.array(rd["arr"][rows])).to(dev))
     return tgt, valid
+
+
+def t0c_loss(policy, batch):
+    """T0-C consistency: 1 - cos(prefix hidden states of a jittered view, stop-grad prefix hidden
+    states of the training view), mean over valid prefix tokens, first INVAR_FRAC of the batch."""
+    import lerobot.policies.smolvla.modeling_smolvla as M
+    from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
+
+    b = batch["observation.state"].shape[0]
+    n = max(1, int(round(b * INVAR_FRAC)))
+    b1 = {k: (v[:n] if torch.is_tensor(v) and v.ndim > 0 and v.shape[0] == b else v) for k, v in batch.items()}
+    b2 = dict(b1)
+    for k in list(b2.keys()):
+        v = b2[k]
+        if k.startswith("observation.images.") and not k.endswith("_padding_mask") and torch.is_tensor(v) and v.ndim in (4, 5):
+            shape = v.shape
+            x = v.reshape(-1, *shape[-3:]).float()
+            x = _randconv(x) if INVAR_VIEW == "randconv" else _jitter(x, INVAR_JITTER)
+            b2[k] = x.reshape(shape).to(v.dtype)
+    m = policy.model
+
+    def prefix_out(bb):
+        images, img_masks = policy.prepare_images(bb)
+        state = policy.prepare_state(bb)
+        pe, pp, pa = m.embed_prefix(images, img_masks, bb[OBS_LANGUAGE_TOKENS], bb[OBS_LANGUAGE_ATTENTION_MASK], state=state)
+        att2d = M.make_att_2d_masks(pp, pa)
+        pos = torch.cumsum(pp, dim=1) - 1
+        outs, _ = m.vlm_with_expert.forward(attention_mask=att2d, position_ids=pos, past_key_values=None,
+                                            inputs_embeds=[pe, None], use_cache=True)  # prefix-only: cache-filling path (see pretrain_foresight.py)
+        return outs[0], pp
+
+    with torch.no_grad():
+        h1, pad = prefix_out(b1)
+    h2, _ = prefix_out(b2)
+    cos = torch.nn.functional.cosine_similarity(h2.float(), h1.float().detach(), dim=-1)
+    w = pad.float()
+    return ((1 - cos) * w).sum() / w.sum().clamp(min=1.0)
+
+
+def setup_t0c(policy):
+    inner = policy.forward
+
+    def forward_with_t0c(batch, *a, **k):
+        loss, d = inner(batch, *a, **k)
+        if not policy.training:
+            return loss, d
+        c = t0c_loss(policy, batch)
+        d["t0c_loss"] = float(c.detach())
+        return loss + 0.1 * T0C_W * c, d
+
+    policy.forward = forward_with_t0c
+    msg = f"[augur] T0-C consistency loss, weight {T0C_W} x 0.1, view {INVAR_VIEW}, {INVAR_FRAC:.0%} of the batch"
+    print(msg, flush=True)
+    logging.info(msg)
 
 
 def setup_drift(policy):
@@ -432,6 +506,8 @@ def make_policy_with_lora(*args, **kwargs):
         logging.info(f"[augur] foresight {FS_TARGET}-{FS_MODE} K={FS_K} lambda={FS_LAMBDA}; {msg}")
     if DRIFT_FRAC > 0:
         setup_drift(policy)
+    if T0C_W > 0:
+        setup_t0c(policy)
     n_lora = sum(p.numel() for name, p in policy.named_parameters() if "lora_" in name)
     logging.info(f"[augur] LoRA r={LORA_R} alpha={LORA_ALPHA} on {n} VLM projections ({n_lora:,} params); aug={AUG_NAME}")
     print(f"[augur] LoRA r={LORA_R} alpha={LORA_ALPHA} on {n} VLM projections ({n_lora:,} params); aug={AUG_NAME}", flush=True)

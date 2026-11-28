@@ -1,0 +1,245 @@
+"""Freed-slot allocation after round 1 (LOG-008 Section 6-3 as amended by Section 9; LOG-009).
+
+A queue job `slot<k>` runs:  python scripts/decide_round1.py --slot k
+The first slot to run decides the allocation ONCE from the results available then, and saves it
+to runs/pilot2/allocation.json (later slots reuse it; nothing is re-decided). Rule, in order:
+  1. every round-1 candidate whose seed-0 dev Plus mean is >= +3 over the mean of the T0 seeds
+     -> its seed-1 replication, best first (weight-space candidates only where a seed-1 version
+        exists: interpolations; checkpoint averaging and the seed soup have none);
+  2. if none: D-line signal = mean luck-corrected excess over T2/T3/T5 x seeds > +2 on held-out AND
+     same-target consistency significant in >= half of the pairs -> D-line version 1 (d1_gate);
+  3. otherwise the cause-map tests: C5 dose (T3-TR, lambda 0.03), then C6 horizon (T3-TT, 0.5 s).
+(Read as an order of priority: whatever the earlier rules leave free goes to the later ones.)
+Slot k then trains and evaluates item k of the allocation (dev pilot list, LIBERO-Plus), or writes
+"nothing allocated". Its marker runs/pilot2/slots/slot<k>.done is the queue's done file.
+
+  python scripts/decide_round1.py --show      # print what the rule would allocate now (no writes)
+"""
+import argparse
+import csv
+import itertools
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+p = argparse.ArgumentParser()
+p.add_argument("--slot", type=int)
+p.add_argument("--show", action="store_true")
+p.add_argument("--S", type=int, default=30000)
+p.add_argument("--cache", default="~/augur/data/foresight_cache")
+args = p.parse_args()
+REPO = Path(__file__).resolve().parent.parent
+os.chdir(REPO)
+ALLOC = Path("runs/pilot2/allocation.json")
+SLOTS = Path("runs/pilot2/slots")
+PLUS = ["Background Textures", "Camera Viewpoints", "Language Instructions", "Light Conditions",
+        "Objects Layout", "Robot Initial States", "Sensor Noise"]
+KEY = ("suite", "orig_task", "category", "task_ids_index", "rep")
+ROUND1 = ["w_interp_t3tr_s0_a30", "w_interp_t3tr_s0_a50", "w_interp_t3tr_s0_a70", "w_interp_t3r_s0_a50",
+          "w_ckptavg_t0_s0", "w_soup_t0", "m_invar_t3tr_s0", "m_drift_t3tr_s0", "m_detach_t3tt_s0",
+          "m_invarrc_t3tr_s0"]
+TRAIN = ("python scripts/train_augur.py --policy.type=smolvla --policy.load_vlm_weights=true "
+         "--policy.push_to_hub=false --policy.use_amp=true --dataset.repo_id=lerobot/libero "
+         "--dataset.video_backend=torchcodec --batch_size=32 --log_freq=100 --num_workers=8 "
+         "--wandb.enable=false")
+C = os.path.expanduser(args.cache)
+
+
+def load(path):
+    if not os.path.exists(path):
+        return None
+    return {tuple(r[k] for k in KEY): int(r["success"]) for r in csv.DictReader(open(path))
+            if r["success"] != "error" and r["category"] in PLUS}
+
+
+def plus(d, keys):
+    return 100 * np.mean([np.mean([d[k] for k in keys if k[2] == a]) for a in PLUS])
+
+
+def ckpt(run):
+    return f"{run}/checkpoints/{args.S:06d}/pretrained_model"
+
+
+def screening():
+    t0 = [load(f"runs/eval/pilot/t0_s{s}/plus/results.csv") for s in (0, 1, 2)]
+    t0 = [d for d in t0 if d]
+    out = {}
+    for c in ROUND1:
+        d = load(f"runs/eval/pilot2/{c}/plus/results.csv")
+        if d is None or not t0:
+            continue
+        keys = sorted(set(d).intersection(*[set(x) for x in t0]))
+        out[c] = plus(d, keys) - np.mean([plus(x, keys) for x in t0])
+    return out
+
+
+def d_signal(shuffles=1000):
+    rng = np.random.default_rng(20261128)
+    runs = {}
+    for t in ("t2", "t3", "t5"):
+        for m in ("tr", "tt"):
+            for s in (0, 1, 2):
+                d = load(f"runs/eval/main/{t}_{m}_s{s}/plus/results.csv")
+                if d:
+                    runs[(t, m, s)] = d
+    keys = sorted(set.intersection(*[set(v) for v in runs.values()]))
+    ax = np.array([k[2] for k in keys])
+    V = {k: np.array([v[x] for x in keys]) for k, v in runs.items()}
+
+    def gain(a, b):
+        return 100 * np.maximum(a, b).mean() - 100 * max(a.mean(), b.mean())
+
+    ex, cons = [], []
+    for t in ("t2", "t3", "t5"):
+        noise = [gain(V[(t, m, a)], V[(t, m, b)]) for m in ("tr", "tt") for a, b in itertools.combinations((0, 1, 2), 2)]
+        ex += [gain(V[(t, "tr", s)], V[(t, "tt", s)]) - np.mean(noise) for s in (0, 1, 2)]
+        w = {s: ((V[(t, "tt", s)] == 1) & (V[(t, "tr", s)] == 0)).astype(float) for s in (0, 1, 2)}
+        for a, b in itertools.combinations((0, 1, 2), 2):
+            if w[a].std() == 0 or w[b].std() == 0:  # no TT-only wins in one seed: not consistent
+                cons.append(False)
+                continue
+            obs = np.corrcoef(w[a], w[b])[0, 1]
+            cnt = 0
+            for _ in range(shuffles):
+                bb = w[b].copy()
+                for g in [np.where(ax == x)[0] for x in PLUS]:
+                    bb[g] = w[b][rng.permutation(g)]
+                cnt += np.corrcoef(w[a], bb)[0, 1] >= obs
+            cons.append((cnt + 1) / (shuffles + 1) < 0.05)
+    return float(np.mean(ex)), float(np.mean(cons))
+
+
+def seed1_item(c):
+    if c.startswith("w_interp_t3tr_s0_a") or c == "w_interp_t3r_s0_a50":
+        return c.replace("_s0_", "_s1_")
+    if c.startswith("m_"):
+        return c.replace("_s0", "_s1")
+    return None  # checkpoint averaging / seed soup: no seed-1 version
+
+
+def decide():
+    """Priority list (LOG-008 6-3 read as an order of priority across the three slots, LOG-009 2-5):
+    seed-1 replications of advancing candidates, then d1_gate if the D-line signal holds, then C5, C6."""
+    sc = screening()
+    adv = sorted([c for c, g in sc.items() if g >= 3], key=lambda c: -sc[c])
+    items = [i for i in (seed1_item(c) for c in adv) if i]
+    ex, cons = d_signal()
+    if ex > 2 and cons >= 0.5:
+        items.append("d1_gate_t3tt_s0")
+    items += ["c5_dose_t3tr_s0", "c6_horizon_t3tt_s0"]
+    reason = (f"advancing at seed 0 (>= +3 vs T0 mean): {[(c, round(float(sc[c]), 1)) for c in adv] or 'none'}; "
+              f"D-line signal: mean excess {ex:+.2f}, consistent pairs {cons:.0%} -> "
+              f"{'d1_gate allocated' if 'd1_gate_t3tt_s0' in items else 'no d1_gate'}")
+    return {"decided": time.strftime("%Y-%m-%d %H:%M"), "screening": {c: round(float(g), 2) for c, g in sc.items()},
+            "missing": [c for c in ROUND1 if c not in sc], "d_excess": round(ex, 2), "d_consistent": round(cons, 2),
+            "items": items, "reason": reason}
+
+
+def conda(env, cmd):
+    exe = os.environ.get("CONDA_EXE")
+    base = str(Path(exe).resolve().parent.parent) if exe else \
+        subprocess.run(["conda", "info", "--base"], capture_output=True, text=True).stdout.strip()
+    return f"source {base}/etc/profile.d/conda.sh && conda activate {env} && cd {shlex.quote(str(REPO))} && {cmd}"
+
+
+def run(line):
+    print(f"[{time.strftime('%m-%d %H:%M')}] $ {line[-300:]}", flush=True)
+    rc = subprocess.run(["bash", "-c", line]).returncode
+    if rc:
+        sys.exit(f"step failed (rc {rc})")
+
+
+def dev_eval(name, policy):
+    out = f"runs/eval/pilot2/{name}/plus"
+    if os.path.exists(f"{out}/results.csv"):
+        return
+    if os.path.exists(out):
+        os.rename(out, out + time.strftime(".partial_%m%d_%H%M"))
+    env = "HF_HUB_OFFLINE=1 MUJOCO_GL=egl GALLIUM_DRIVER=d3d12"
+    run(conda("augur-plus", f"{env} python scripts/eval_plan.py --policy {policy} --phase pilot --batch 8 --out {out}"))
+
+
+def train(name, seed, target, mode, extra):
+    out = f"runs/train/pilot2/{name}"
+    if os.path.exists(f"{ckpt(out)}/model.safetensors"):
+        return out
+    if os.path.exists(out):
+        os.rename(out, out + time.strftime(".partial_%m%d_%H%M"))
+    env = {"AUGUR_TARGET": target, "AUGUR_MODE": mode, "AUGUR_CACHE": C}
+    if target != "none":
+        env["AUGUR_INIT"] = f"runs/pretrain/{target}_hr_s0/final.pt"
+    env.update(extra)
+    e = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
+    run(conda("augur", f"{e} env -u HF_HUB_OFFLINE {TRAIN} --steps={args.S} --save_freq={args.S} --seed={seed} --output_dir={out}"))
+    return out
+
+
+def run_run(cond, seed):  # same mapping as make_pilot2_queue.py
+    if cond == "t0" and seed == 0:
+        return "runs/train/t0_curve_s0"
+    sub = "pilot" if seed in (0, 1) and cond in ("t0", "t3_tr", "t3_tt", "t3_r", "t5_tr", "t5_tt") else "stage1"
+    return f"runs/train/{sub}/{cond}_s{seed}"
+
+
+def execute(item):
+    if item.startswith("w_interp_"):  # seed-1 interpolation
+        src = "t3_tr" if item.startswith("w_interp_t3tr") else "t3_r"
+        a = int(item.rsplit("_a", 1)[1]) / 100
+        out = f"runs/pilot2/weights/{item}"
+        if not os.path.exists(f"{out}/model.safetensors"):
+            run(conda("augur", f"python scripts/weight_avg.py --force --out {out} --inputs {ckpt(run_run(src, 1))} "
+                               f"{ckpt(run_run('t0', 1))} --weights {1 - a},{a}"))
+        dev_eval(item, out)
+        return
+    if item.startswith("m_"):
+        kind = item.split("_")[1]
+        cond = "t3_tt" if "t3tt" in item else "t3_tr"
+        mode = cond.split("_")[1]
+        extra = {"invar": {"AUGUR_INVAR": "1.0"}, "invarrc": {"AUGUR_INVAR": "1.0", "AUGUR_INVAR_VIEW": "randconv"},
+                 "drift": {"AUGUR_DRIFT": "0.1", "AUGUR_DRIFT_REF": f"{ckpt(run_run('t3_tr', 1))}/augur_lora.safetensors"},
+                 "detach": {"AUGUR_FS_DETACH": "1"}}[kind]
+        out = train(item, 1, "t3", mode, extra)
+        dev_eval(item, ckpt(out))
+        return
+    if item == "d1_gate_t3tt_s0":
+        out = train(item, 0, "t3", "tt", {"AUGUR_GATE": "1", "AUGUR_COND_DROPOUT": "0.5"})
+    elif item == "c5_dose_t3tr_s0":
+        out = train(item, 0, "t3", "tr", {"AUGUR_LAMBDA": "0.03"})
+    elif item == "c6_horizon_t3tt_s0":
+        if not os.path.exists(os.path.join(C, "libero_future_h5.npy")):
+            run(conda("augur", f"python scripts/make_horizon_cache.py --cache {C} --h 5"))
+        out = train(item, 0, "t3", "tt", {"AUGUR_HORIZON": "5"})
+    else:
+        sys.exit(f"unknown item {item}")
+    dev_eval(item, ckpt(out))
+
+
+if args.show:
+    print(json.dumps(decide(), indent=1))
+    sys.exit(0)
+assert args.slot and args.slot >= 1, "--slot k"
+SLOTS.mkdir(parents=True, exist_ok=True)
+if ALLOC.exists():
+    alloc = json.load(open(ALLOC))
+else:
+    alloc = decide()
+    json.dump(alloc, open(ALLOC, "w"), indent=1)
+print(f"allocation ({alloc['decided']}): {alloc['items']}\n  {alloc['reason']}", flush=True)
+if alloc["missing"]:
+    print(f"  note: round-1 results missing at decision time: {alloc['missing']}", flush=True)
+marker = SLOTS / f"slot{args.slot}.done"
+if args.slot > len(alloc["items"]):
+    marker.write_text(f"{time.strftime('%Y-%m-%d %H:%M')} nothing allocated\n")
+    print(f"slot {args.slot}: nothing allocated", flush=True)
+    sys.exit(0)
+item = alloc["items"][args.slot - 1]
+print(f"slot {args.slot}: {item}", flush=True)
+execute(item)
+marker.write_text(f"{time.strftime('%Y-%m-%d %H:%M')} {item}\n")
+print(f"slot {args.slot}: {item} finished", flush=True)

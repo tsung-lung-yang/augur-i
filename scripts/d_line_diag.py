@@ -179,6 +179,24 @@ def analyse(root, seeds, label):
         for _, name, o, pv in sel:
             print(f"   {name:22s} phi {o:+.3f}  p {pv:.3f}")
 
+    # 3b. control: are TT wins special, or just borderline episodes?
+    print("\n=== 3b. control: overlap of TT wins with T0 wins over the same TR (other seed) ===")
+    print("(T0 win = T0 succeeds where TR fails. If 'TT wins' overlap across seeds only because some")
+    print(" episodes are borderline, T0 wins overlap with them about as much as TT wins do.)")
+    for t in tg:
+        ss = [s for s in seeds if (t, s) in wins]
+        tt_phi, t0_phi = [], []
+        for a, b in itertools.permutations(ss, 2):
+            if ("t0", b) not in V:
+                continue
+            t0w = (V[("t0", b)] == 1) & (V[(f"{t}_tr", b)] == 0)
+            tt_phi.append(phi(wins[(t, a)], wins[(t, b)]))
+            t0_phi.append(phi(wins[(t, a)], t0w))
+        if tt_phi:
+            print(f"{t}: TT win vs TT win (other seed) mean phi {np.nanmean(tt_phi):+.3f} | "
+                  f"TT win vs T0 win (other seed) {np.nanmean(t0_phi):+.3f} -> "
+                  + ("TT-specific" if np.nanmean(tt_phi) > np.nanmean(t0_phi) + 0.03 else "no more than borderline overlap"))
+
     # 4. predictability
     print("\n=== 4. gate from pre-action information, fitted on the other seeds (Plus, points vs TR) ===")
     feats = {

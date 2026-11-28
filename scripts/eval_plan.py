@@ -37,6 +37,7 @@ p.add_argument("--batch", type=int, default=10)
 p.add_argument("--n_action_steps", type=int, default=5)
 p.add_argument("--no_amp", action="store_true")
 p.add_argument("--videos", action="store_true")
+p.add_argument("--fs_log", action="store_true", help="analysis only (LOG-010): log imagination error per call")
 p.add_argument("--seed", type=int, default=1000)
 p.add_argument("--obs", type=int, default=256, help="camera height = width in px (LIBERO-Plus noise assumes 256)")
 args, extra = p.parse_known_args()
@@ -67,6 +68,9 @@ for suite in args.suites.split(","):
     sdir.mkdir()
     json.dump(spec, open(sdir / "spec.json", "w"))
     env = dict(os.environ, PYTHONUNBUFFERED="1", AUGUR_MIXED_SPEC=str(sdir / "spec.json"), AUGUR_EVAL_VIDEOS="1" if args.videos else "0")
+    env.pop("AUGUR_FS_LOG", None)
+    if args.fs_log:
+        env["AUGUR_FS_LOG"] = str(sdir / "fslog")
     cmd = [
         sys.executable, str(here / "eval_mixed.py"),
         f"--policy.path={args.policy}", f"--env.type={args.env_type}", f"--env.task={suite}",
