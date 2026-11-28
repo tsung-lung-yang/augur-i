@@ -14,6 +14,13 @@ Slot k then trains and evaluates item k of the allocation (dev pilot list, LIBER
 "nothing allocated". Its marker runs/pilot2/slots/slot<k>.done is the queue's done file.
 
   python scripts/decide_round1.py --show      # print what the rule would allocate now (no writes)
+  python scripts/decide_round1.py --override 2 c3_langc_t3tr_s0 --log LOG-011
+      replace the item of a slot that has not started by a candidate registered in the named log
+      (refused for a seed-1 replication, which keeps priority, and for a started or finished slot)
+Candidate items (code in train_augur.py, run only after their registration):
+  c1_pcgrad_t3tr_s0   T3-TR, AUGUR_PCGRAD=1
+  c3_langc_t3tr_s0    T3-TR, AUGUR_LANG_CONTRAST=1.0
+  c4_unc_t3tt_s0      T3-TT, AUGUR_UNC=1.0
 """
 import argparse
 import csv
@@ -31,6 +38,8 @@ import numpy as np
 p = argparse.ArgumentParser()
 p.add_argument("--slot", type=int)
 p.add_argument("--show", action="store_true")
+p.add_argument("--override", nargs=2, metavar=("SLOT", "ITEM"))
+p.add_argument("--log", default=None, help="the log that registers the override item")
 p.add_argument("--S", type=int, default=30000)
 p.add_argument("--cache", default="~/augur/data/foresight_cache")
 args = p.parse_args()
@@ -209,6 +218,12 @@ def execute(item):
         return
     if item == "d1_gate_t3tt_s0":
         out = train(item, 0, "t3", "tt", {"AUGUR_GATE": "1", "AUGUR_COND_DROPOUT": "0.5"})
+    elif item == "c1_pcgrad_t3tr_s0":
+        out = train(item, 0, "t3", "tr", {"AUGUR_PCGRAD": "1"})
+    elif item == "c3_langc_t3tr_s0":
+        out = train(item, 0, "t3", "tr", {"AUGUR_LANG_CONTRAST": "1.0"})
+    elif item == "c4_unc_t3tt_s0":
+        out = train(item, 0, "t3", "tt", {"AUGUR_UNC": "1.0"})
     elif item == "c5_dose_t3tr_s0":
         out = train(item, 0, "t3", "tr", {"AUGUR_LAMBDA": "0.03"})
     elif item == "c6_horizon_t3tt_s0":
@@ -220,8 +235,31 @@ def execute(item):
     dev_eval(item, ckpt(out))
 
 
+CANDIDATES = ("c1_pcgrad_t3tr_s0", "c3_langc_t3tr_s0", "c4_unc_t3tt_s0")
 if args.show:
     print(json.dumps(decide(), indent=1))
+    sys.exit(0)
+if args.override:
+    k, new = int(args.override[0]), args.override[1]
+    assert new in CANDIDATES, f"override item must be one of {CANDIDATES}"
+    assert args.log, "--log: name the log that registers this item"
+    assert ALLOC.exists(), "no allocation yet (slot 1 has not run)"
+    alloc = json.load(open(ALLOC))
+    items = alloc["items"]
+    if (SLOTS / f"slot{k}.done").exists():
+        sys.exit(f"slot {k} has finished; nothing changed")
+    old = items[k - 1] if k <= len(items) else None
+    if old and os.path.exists(f"runs/train/pilot2/{old}"):
+        sys.exit(f"slot {k} has started ({old}); nothing changed")
+    if old and "_s1" in old:
+        sys.exit(f"slot {k} holds a seed-1 replication ({old}), which keeps priority; nothing changed")
+    while len(items) < k:
+        items.append(None)
+    items[k - 1] = new
+    alloc.setdefault("overrides", []).append({"slot": k, "old": old, "new": new, "log": args.log,
+                                              "time": time.strftime("%Y-%m-%d %H:%M")})
+    json.dump(alloc, open(ALLOC, "w"), indent=1)
+    print(f"slot {k}: {old} -> {new} ({args.log})")
     sys.exit(0)
 assert args.slot and args.slot >= 1, "--slot k"
 SLOTS.mkdir(parents=True, exist_ok=True)
@@ -239,6 +277,10 @@ if args.slot > len(alloc["items"]):
     print(f"slot {args.slot}: nothing allocated", flush=True)
     sys.exit(0)
 item = alloc["items"][args.slot - 1]
+if item is None:
+    marker.write_text(f"{time.strftime('%Y-%m-%d %H:%M')} nothing allocated\n")
+    print(f"slot {args.slot}: nothing allocated", flush=True)
+    sys.exit(0)
 print(f"slot {args.slot}: {item}", flush=True)
 execute(item)
 marker.write_text(f"{time.strftime('%Y-%m-%d %H:%M')} {item}\n")

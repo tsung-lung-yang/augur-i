@@ -113,6 +113,23 @@ INVAR_VIEW = os.environ.get("AUGUR_INVAR_VIEW", "jitter")
 GATED = os.environ.get("AUGUR_GATE", "0") == "1"
 HORIZON = int(os.environ.get("AUGUR_HORIZON", "10"))
 T0C_W = float(os.environ.get("AUGUR_T0C", "0"))
+# Candidates for after the round-1 diagnoses (NOT registered; each needs LOG-011 or later before it runs):
+#   AUGUR_PCGRAD=1        C1: per-tensor PCGrad on LoRA -- where the foresight gradient of a LoRA tensor
+#                         conflicts with its action gradient (negative dot product), the conflicting
+#                         component along the action gradient is removed (Yu et al. 2020, per tensor)
+#   AUGUR_LANG_CONTRAST=w C3: language-contrastive foresight -- the foresight made with another sample's
+#                         instruction must be worse than with the real one by AUGUR_LANG_MARGIN
+#                         (hinge on the target MSE), on AUGUR_INVAR_FRAC of the batch; added as w x lambda
+#   AUGUR_UNC=w           C4 (TT only): uncertainty-gated imagination -- a head predicts the foresight error
+#                         (trained to the measured error, weight w x lambda) and scales the conditioning
+#                         tokens by sigmoid((theta - e_hat) / tau) (augur_foresight.py)
+PCGRAD = os.environ.get("AUGUR_PCGRAD", "0") == "1"
+LANG_W = float(os.environ.get("AUGUR_LANG_CONTRAST", "0"))
+LANG_MARGIN = float(os.environ.get("AUGUR_LANG_MARGIN", "0.1"))
+UNC_W = float(os.environ.get("AUGUR_UNC", "0"))
+assert not (PCGRAD and os.environ.get("AUGUR_FS_DETACH", "0") == "1"), "PCGrad and detach exclude each other"
+assert not (UNC_W > 0 and FS_MODE != "tt"), "AUGUR_UNC needs TT mode"
+assert not (FS_TARGET == "none" and (PCGRAD or LANG_W > 0 or UNC_W > 0)), "candidates need a foresight target"
 assert HORIZON in (5, 10)
 assert HORIZON == 10 or FS_TARGET in ("t2", "t3"), "AUGUR_HORIZON=5 needs a t2 or t3 target (t5 flow is cached at 1 s)"
 assert not (GATED and FS_MODE != "tt"), "AUGUR_GATE needs TT mode"
@@ -174,7 +191,7 @@ def _save_merged(self, save_directory, state_dict=None):
     type(self)._save_pretrained(self, save_directory, state_dict=sd)
     info = {"aug": AUG_NAME, "aug_params": AUG, "lora_r": LORA_R, "lora_alpha": LORA_ALPHA,
             "lora_targets": LORA_TARGETS, "lora_merged": True, "target": "none",
-            "gated": GATED, "remedy": remedy_info()}
+            "gated": GATED, "unc": UNC_W > 0, "remedy": remedy_info()}
     if "fs" in _FS:
         import augur_foresight as AF
 
@@ -248,7 +265,7 @@ def setup_foresight(policy):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import augur_foresight as AF
 
-    fs = AF.install(policy, FS_TARGET, FS_MODE, k=FS_K, gated=GATED)
+    fs = AF.install(policy, FS_TARGET, FS_MODE, k=FS_K, gated=GATED, unc=UNC_W > 0)
     dev = next(policy.parameters()).device
     if FS_TARGET == "t5":
         st = json.load(open(os.path.join(FS_CACHE, "flow_stats.json")))["libero"]
@@ -264,7 +281,7 @@ def setup_foresight(policy):
             for n, t in ck["lora"].items():
                 named[n].copy_(t)
         res = fs.load_state_dict(ck["augur"], strict=False)
-        allowed = {"cond_proj.weight", "cond_proj.bias", "cond_pos", "gate"}
+        allowed = {"cond_proj.weight", "cond_proj.bias", "cond_pos", "gate", "unc_head.weight", "unc_head.bias", "unc_theta"}
         assert set(res.missing_keys) <= allowed and not res.unexpected_keys, res
         fs.ema = {n: t.to(dev) for n, t in ck["ema"].items()} if ck["ema"] else {}
         assert ck["args"]["target"] == FS_TARGET and ck["args"]["k"] == FS_K, "pretraining target/K mismatch"
@@ -296,7 +313,23 @@ def setup_foresight(policy):
             inv = invariance_loss(self, batch, z_hat)
             aux = aux + FS_LAMBDA * INVAR_W * inv
             d["invar_loss"] = float(inv.detach())
-        if FS_DETACH and torch.is_grad_enabled():
+        if LANG_W > 0:
+            lc = lang_contrast_loss(self, batch, tgt, valid, z_hat)
+            aux = aux + FS_LAMBDA * LANG_W * lc
+            d["lang_contrast"] = float(lc.detach())
+        if UNC_W > 0:
+            v = valid.float()
+            lu = (((fs.last_ehat - fe.detach().float()) ** 2) * v).sum() / v.sum().clamp(min=1.0)
+            aux = aux + FS_LAMBDA * UNC_W * lu
+            d["unc_loss"] = float(lu.detach())
+            d["unc_w"] = float(fs._w.detach().mean()) if fs._w is not None else float("nan")
+            d["unc_theta"] = float(fs.unc_theta.detach())
+        if PCGRAD:  # share of LoRA tensors whose foresight gradient conflicted, previous step
+            if _FS.get("pc_n"):
+                _FS["pc_last"] = _FS["pc_conf"] / _FS["pc_n"]
+                _FS["pc_n"], _FS["pc_conf"] = 0, 0
+            d["pcgrad_conflict"] = _FS.get("pc_last", float("nan"))
+        if (FS_DETACH or PCGRAD) and torch.is_grad_enabled():
             # remove the foresight terms' gradient from LoRA: compute it now, subtract it in the
             # parameter hooks when the full backward reaches LoRA (registered in setup_foresight)
             ps = _FS["lora_list"]
@@ -305,22 +338,66 @@ def setup_foresight(policy):
         return loss + aux, d
 
     policy.forward = types.MethodType(forward_with_foresight, policy)
-    if FS_DETACH:
+    if FS_DETACH or PCGRAD:
         _FS["lora_list"] = [p for n, p in policy.named_parameters() if ".lora_" in n and p.requires_grad]
         _FS["sub"] = {}
+        _FS["pc_n"], _FS["pc_conf"] = 0, 0
 
         def _make_hook(p):
             def hook(grad):
                 g = _FS["sub"].pop(id(p), None)
-                return grad if g is None else grad - g.to(grad.dtype)
+                if g is None:
+                    return grad
+                g = g.to(grad.dtype)
+                if FS_DETACH:
+                    return grad - g
+                # PCGrad per tensor: foresight part g, action part a = grad - g
+                a = grad - g
+                dot = (g.float() * a.float()).sum()
+                _FS["pc_n"] += 1
+                if dot < 0:
+                    _FS["pc_conf"] += 1
+                    grad = grad - (dot / (a.float().pow(2).sum() + 1e-20)).to(grad.dtype) * a
+                return grad
             return hook
 
         for p in _FS["lora_list"]:
             p.register_hook(_make_hook(p))
-        msg += "; remedy: foresight does not update LoRA"
+        msg += "; remedy: foresight does not update LoRA" if FS_DETACH else "; candidate: per-tensor PCGrad on LoRA"
+    if LANG_W > 0:
+        msg += f"; candidate: language-contrastive foresight w={LANG_W} margin={LANG_MARGIN}"
+    if UNC_W > 0:
+        msg += f"; candidate: uncertainty-gated imagination w={UNC_W}"
     if INVAR_W > 0:
         msg += f"; remedy: appearance invariance w={INVAR_W} on {INVAR_FRAC:.0%} of the batch, view {INVAR_VIEW}"
     return fs, msg
+
+
+def lang_contrast_loss(policy, batch, tgt, valid, z_hat):
+    """Candidate C3: hinge(MSE(z_real, tgt) - MSE(z_other_instruction, tgt) + margin) on the first
+    INVAR_FRAC of the batch; the other instruction is the next sample's (samples whose instruction
+    tokens are identical to it are left out). Both foresight passes keep their gradients."""
+    from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
+
+    fs, m = _FS["fs"], policy.model
+    b = batch["observation.state"].shape[0]
+    n = max(2, int(round(b * INVAR_FRAC)))
+    b1 = {k: (v[:n] if torch.is_tensor(v) and v.ndim > 0 and v.shape[0] == b else v) for k, v in batch.items()}
+    lt, lm = b1[OBS_LANGUAGE_TOKENS], b1[OBS_LANGUAGE_ATTENTION_MASK]
+    perm = torch.roll(torch.arange(n, device=lt.device), 1)
+    lb = lm.bool()
+    same = ((lt == lt[perm]) | ~lb).all(dim=1) & (lb == lb[perm]).all(dim=1)
+    differs = ~same
+    images, img_masks = policy.prepare_images(b1)
+    state = policy.prepare_state(b1)
+    pe, pp, pa = m.embed_prefix(images, img_masks, lt[perm], lm[perm], state=state)
+    p_out, _ = m.augur_prefix_only(pe, pp, pa)
+    z_s = fs.predict(p_out[:, fs._q0: fs._q0 + fs.k])
+    t = tgt[:n].float()
+    err_r = ((z_hat[:n].float() - t) ** 2).mean(dim=(1, 2))
+    err_s = ((z_s.float() - t) ** 2).mean(dim=(1, 2))
+    mask = (valid[:n] & differs).float()
+    return (torch.relu(err_r - err_s + LANG_MARGIN) * mask).sum() / mask.sum().clamp(min=1.0)
 
 
 def invariance_loss(policy, batch, z_ref):
@@ -394,7 +471,9 @@ def remedy_info():
             "drift_lambda": _FS.get("drift_lambda"), "invar_w": INVAR_W, "invar_frac": INVAR_FRAC if INVAR_W > 0 else None,
             "invar_view": INVAR_VIEW if INVAR_W > 0 else None, "gated": GATED,
             "cond_dropout": float(os.environ.get("AUGUR_COND_DROPOUT", "0")) or None,
-            "horizon": HORIZON, "t0c_w": T0C_W or None}
+            "horizon": HORIZON, "t0c_w": T0C_W or None, "pcgrad": PCGRAD, "lang_contrast": LANG_W or None,
+            "lang_margin": LANG_MARGIN if LANG_W > 0 else None, "unc_w": UNC_W or None,
+            "unc_tau": float(os.environ.get("AUGUR_UNC_TAU", "0.05")) if UNC_W > 0 else None}
 
 
 def foresight_targets(index):

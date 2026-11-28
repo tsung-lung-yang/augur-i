@@ -37,9 +37,10 @@ TARGET_DIMS = {"t5": 32, "t2": 768}
 
 class Foresight(nn.Module):
     def __init__(self, hidden: int, expert_hidden: int, target: str, mode: str, k: int = 4, ema_tau: float = 0.996,
-                 gated: bool = False):
+                 gated: bool = False, unc: bool = False):
         super().__init__()
         self.gated = bool(gated) and mode == "tt"
+        self.unc = bool(unc) and mode == "tt"
         assert target in ("t2", "t3", "t5") and mode in ("tr", "tt")
         self.target, self.mode, self.k, self.hidden, self.ema_tau = target, mode, k, hidden, ema_tau
         d = hidden if target == "t3" else TARGET_DIMS[target]
@@ -51,11 +52,16 @@ class Foresight(nn.Module):
             self.cond_pos = nn.Parameter(torch.zeros(k, expert_hidden))
             if self.gated:
                 self.gate = nn.Parameter(torch.zeros(1))
+            if self.unc:  # candidate C4 (unregistered until LOG-011): uncertainty-gated imagination
+                self.unc_head = nn.Linear(hidden, 1)
+                self.unc_theta = nn.Parameter(torch.full((1,), UNC_THETA0))
         self.register_buffer("tgt_mean", torch.zeros(d), persistent=True)
         self.register_buffer("tgt_std", torch.ones(d), persistent=True)
         # runtime state (not saved)
         self._cond = None
         self._keep = None  # (B,) bool: which samples keep their conditioning tokens (None = all)
+        self._w = None  # (B,) imagination weight from the predicted foresight error (unc only)
+        self.last_ehat = None
         self._q0 = None
         self.last_pred = None
         self.ema = {}
@@ -64,10 +70,22 @@ class Foresight(nn.Module):
     def predict(self, h_q):
         return self.head(h_q.float())
 
+    def set_unc(self, h_q):
+        """unc: predicted foresight error e_hat >= 0 from the query outputs, and the per-sample
+        imagination weight w = sigmoid((theta - e_hat) / tau), e_hat detached in w."""
+        if not self.unc:
+            self._w = None
+            return
+        e = F.softplus(self.unc_head(h_q.float().mean(1))).squeeze(-1)
+        self.last_ehat = e
+        self._w = torch.sigmoid((self.unc_theta - e.detach()) / UNC_TAU)
+
     def cond_tokens(self, z_hat, dtype):
         t = self.cond_proj(z_hat) + self.cond_pos[None]
         if self.gated:
             t = t * self.gate
+        if self._w is not None:
+            t = t * self._w[:, None, None].to(t.dtype)
         return t.to(dtype)
 
     def set_keep(self, b, device):
@@ -140,16 +158,21 @@ TT_OFF = _os.environ.get("AUGUR_TT_OFF", "0") == "1"
 # error during evaluation; scripts/o1_test.py replaces z_hat by the true or a shuffled future).
 # None in every registered training and evaluation.
 ZHAT_HOOK = None
+# Candidate C4 (not registered; LOG-011 if used): uncertainty-gated imagination, AUGUR_UNC in
+# train_augur.py. theta starts at AUGUR_UNC_THETA (default 0: imagination almost off at the start,
+# as for the zero gate); tau = AUGUR_UNC_TAU.
+UNC_THETA0 = float(_os.environ.get("AUGUR_UNC_THETA", "0"))
+UNC_TAU = float(_os.environ.get("AUGUR_UNC_TAU", "0.05"))
 
 
-def install(policy, target: str, mode: str, k: int = 4, gated: bool = False):
+def install(policy, target: str, mode: str, k: int = 4, gated: bool = False, unc: bool = False):
     """Attach Foresight to policy.model and patch its prefix/suffix/forward/inference."""
     import lerobot.policies.smolvla.modeling_smolvla as M
 
     m = policy.model
     vwe = m.vlm_with_expert
     hidden = vwe.config.text_config.hidden_size
-    fs = Foresight(hidden, vwe.expert_hidden_size, target, mode, k, gated=gated).to(next(m.parameters()).device)
+    fs = Foresight(hidden, vwe.expert_hidden_size, target, mode, k, gated=gated, unc=unc).to(next(m.parameters()).device)
     m.augur = fs
     orig_prefix, orig_suffix = m.embed_prefix, m.embed_suffix
     chunk = m.config.chunk_size
@@ -207,6 +230,7 @@ def install(policy, target: str, mode: str, k: int = 4, gated: bool = False):
             # (prefix tokens never attend to the suffix), with one prefix pass instead of two.
             p_out, cache = prefix_only(prefix_embs, prefix_pad, prefix_att)
             z_hat = fs.predict(queries_of(p_out))
+            fs.set_unc(queries_of(p_out))
             fs.last_pred = z_hat
             fs._cond = fs.cond_tokens(z_hat, prefix_embs.dtype)
             try:
@@ -227,6 +251,7 @@ def install(policy, target: str, mode: str, k: int = 4, gated: bool = False):
         if fs.mode == "tt":
             p_out, _ = prefix_only(prefix_embs, prefix_pad, prefix_att)
             z_hat = fs.predict(queries_of(p_out))
+            fs.set_unc(queries_of(p_out))
             fs._cond = fs.cond_tokens(z_hat, prefix_embs.dtype)
         try:
             suffix_embs, suffix_pad, suffix_att = m.embed_suffix(x_t, time)
@@ -254,6 +279,8 @@ def install(policy, target: str, mode: str, k: int = 4, gated: bool = False):
         prefix_embs, prefix_pad, prefix_att = m.embed_prefix(images, img_masks, lang_tokens, lang_masks, state=state)
         p_out, cache = prefix_only(prefix_embs, prefix_pad, prefix_att)
         z_hat = fs.predict(queries_of(p_out))
+        if fs.mode == "tt":
+            fs.set_unc(queries_of(p_out))
         if ZHAT_HOOK is not None:  # analysis only (LOG-010): log or replace the imagined future
             z_hat = ZHAT_HOOK(z_hat, images)
         fs.last_pred = z_hat
@@ -360,7 +387,8 @@ def load_for_eval(policy, path):
     info = json.load(open(j))
     if info.get("target", "none") in (None, "none"):
         return None
-    fs = install(policy, info["target"], info["mode"], int(info.get("k", 4)), gated=bool(info.get("gated", False)))
+    fs = install(policy, info["target"], info["mode"], int(info.get("k", 4)), gated=bool(info.get("gated", False)),
+                 unc=bool(info.get("unc", False)))
     fs.load_state_dict(load_file(str(p / "augur.safetensors")), strict=True)
     fs.eval()
     return fs

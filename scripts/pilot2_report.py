@@ -38,6 +38,10 @@ CAND = {  # name: (reference runs for "T0", start run)
     "t0c_s0": (T0REF, "t0_s0"),
     # LOG-010: the same T3-TT seed-0 model with its imagination masked (analysis, not a candidate)
     "ttoff_t3_tt_s0": (T0REF, "t3_tt_s0"),
+    # candidates, shown only once registered and run (LOG-011 or later)
+    "c1_pcgrad_t3tr_s0": (T0REF, "t3_tr_s0"),
+    "c3_langc_t3tr_s0": (T0REF, "t3_tr_s0"),
+    "c4_unc_t3tt_s0": (T0REF, "t3_tt_s0"),
 }
 # seed-1 replications (LOG-008 Section 5; allocated by decide_round1.py), shown when they exist
 for _n, (_r, _s) in list(CAND.items()):
