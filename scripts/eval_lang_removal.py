@@ -11,6 +11,8 @@ smaller than T0's for at least two of the three foresight models, per suite and 
 Writes <out>/lang.csv: ckpt, suite, mode, task, successes, episodes. Resumable.
 Usage:
   python scripts/eval_lang_removal.py --ckpt <pretrained_model> --out runs/eval/lang/<name>
+  LOG-014 in-distribution check (TT, real instruction only, imagination error logged):
+  python scripts/eval_lang_removal.py --ckpt <tt pretrained_model> --out runs/eval/indist/<name> --modes real --fs_log
 """
 import argparse
 import csv
@@ -30,6 +32,8 @@ p.add_argument("--n_action_steps", type=int, default=5)
 p.add_argument("--obs", type=int, default=256)
 p.add_argument("--seed", type=int, default=1000)
 p.add_argument("--blank", default="complete the task")
+p.add_argument("--modes", default="real,blank", help="LOG-014 in-distribution check: real only")
+p.add_argument("--fs_log", action="store_true", help="LOG-014: log the imagination error (fs_log.py), TT checkpoints")
 args = p.parse_args()
 
 out = Path(args.out)
@@ -45,7 +49,7 @@ with open(csv_path, "a", newline="") as fcsv:
     if new_file:
         w.writerow(["ckpt", "suite", "mode", "task", "successes", "episodes"])
     for suite in args.suites.split(","):
-        for mode in ("real", "blank"):
+        for mode in args.modes.split(","):
             if (suite, mode) in done:
                 continue
             spec = [[t, e] for t in range(10) for e in range(args.n_init)]
@@ -57,6 +61,9 @@ with open(csv_path, "a", newline="") as fcsv:
             json.dump(spec, open(sdir / "spec.json", "w"))
             env = dict(os.environ, PYTHONUNBUFFERED="1", AUGUR_MIXED_SPEC=str(sdir / "spec.json"), AUGUR_EVAL_VIDEOS="0")
             env.pop("AUGUR_DIAG_LANG", None)
+            env.pop("AUGUR_FS_LOG", None)
+            if args.fs_log:
+                env["AUGUR_FS_LOG"] = str(sdir / "fslog")
             if mode == "blank":
                 env["AUGUR_DIAG_LANG"] = args.blank
             cmd = [sys.executable, str(here / "eval_mixed.py"),
