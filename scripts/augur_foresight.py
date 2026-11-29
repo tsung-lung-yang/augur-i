@@ -167,6 +167,11 @@ TT_OFF = _os.environ.get("AUGUR_TT_OFF", "0") == "1"
 # error during evaluation; scripts/o1_test.py replaces z_hat by the true or a shuffled future).
 # None in every registered training and evaluation.
 ZHAT_HOOK = None
+# Analysis only (LOG-019, test A): AUGUR_ZNOISE=s adds s * sd(z) * N(0, 1) to the imagined future at
+# evaluation (sample_actions), from a dedicated generator so the policy's own random numbers are
+# untouched. 0 in every registered run.
+ZNOISE = float(_os.environ.get("AUGUR_ZNOISE", "0"))
+_ZGEN = {}
 # Candidate C4 (not registered; LOG-011 if used): uncertainty-gated imagination, AUGUR_UNC in
 # train_augur.py. theta starts at AUGUR_UNC_THETA (default 0: imagination almost off at the start,
 # as for the zero gate); tau = AUGUR_UNC_TAU.
@@ -292,6 +297,12 @@ def install(policy, target: str, mode: str, k: int = 4, gated: bool = False, unc
             fs.set_unc(queries_of(p_out))
         if ZHAT_HOOK is not None:  # analysis only (LOG-010): log or replace the imagined future
             z_hat = ZHAT_HOOK(z_hat, images)
+        if ZNOISE > 0 and fs.mode == "tt":  # analysis only (LOG-019 test A)
+            g = _ZGEN.get(z_hat.device)
+            if g is None:
+                g = _ZGEN[z_hat.device] = torch.Generator(device=z_hat.device).manual_seed(20261129)
+            eps = torch.randn(z_hat.shape, generator=g, device=z_hat.device, dtype=torch.float32)
+            z_hat = z_hat + (ZNOISE * z_hat.float().std() * eps).to(z_hat.dtype)
         fs.last_pred = z_hat
         fs.set_keep(bsize, device)
         fs._cond = fs.cond_tokens(z_hat, prefix_embs.dtype) if fs.mode == "tt" else None
