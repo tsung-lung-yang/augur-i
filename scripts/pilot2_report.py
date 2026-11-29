@@ -42,6 +42,7 @@ CAND = {  # name: (reference runs for "T0", start run)
     "c1_pcgrad_t3tr_s0": (T0REF, "t3_tr_s0"),
     "c3_langc_t3tr_s0": (T0REF, "t3_tr_s0"),
     "c4_unc_t3tt_s0": (T0REF, "t3_tt_s0"),
+    "c4_unc_t5tt_s0": (T0REF, "t5_tt_s0"),  # LOG-015
 }
 # seed-1 replications (LOG-008 Section 5; allocated by decide_round1.py), shown when they exist
 for _n, (_r, _s) in list(CAND.items()):

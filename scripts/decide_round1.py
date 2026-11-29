@@ -41,6 +41,7 @@ p.add_argument("--show", action="store_true")
 p.add_argument("--override", nargs=2, metavar=("SLOT", "ITEM"))
 p.add_argument("--log", default=None, help="the log that registers the override item")
 p.add_argument("--cslot", type=int, choices=(1, 2), help="LOG-013 early candidate slot: 1 = seed 0, 2 = seed 1 if seed 0 >= +3")
+p.add_argument("--t5slot", action="store_true", help="LOG-015: c4_unc_t5tt_s0 if O1 shows true flow lowers T5 action error >= 10%")
 p.add_argument("--S", type=int, default=30000)
 p.add_argument("--cache", default="~/augur/data/foresight_cache")
 args = p.parse_args()
@@ -250,9 +251,10 @@ def execute(item):
     if base not in VERSIONS or seed not in ("0", "1"):
         sys.exit(f"unknown item {item}")
     mode, extra = VERSIONS[base]
+    target = "t5" if "_t5" in base else "t3"
     if base == "c6_horizon_t3tt" and not os.path.exists(os.path.join(C, "libero_future_h5.npy")):
         run(conda("augur", f"python scripts/make_horizon_cache.py --cache {C} --h 5"))
-    out = train(item, int(seed), "t3", mode, extra)
+    out = train(item, int(seed), target, mode, extra)
     dev_eval(item, ckpt(out))
 
 
@@ -261,6 +263,7 @@ VERSIONS = {"d1_gate_t3tt": ("tt", {"AUGUR_GATE": "1", "AUGUR_COND_DROPOUT": "0.
             "c1_pcgrad_t3tr": ("tr", {"AUGUR_PCGRAD": "1"}),
             "c3_langc_t3tr": ("tr", {"AUGUR_LANG_CONTRAST": "1.0"}),
             "c4_unc_t3tt": ("tt", {"AUGUR_UNC": "1.0"}),
+            "c4_unc_t5tt": ("tt", {"AUGUR_UNC": "1.0"}),  # LOG-015: T5 target, t5_hr pretraining
             "c5_dose_t3tr": ("tr", {"AUGUR_LAMBDA": "0.03"}),
             "c6_horizon_t3tt": ("tt", {"AUGUR_HORIZON": "5"})}
 
@@ -290,6 +293,22 @@ if args.override:
                                               "time": time.strftime("%Y-%m-%d %H:%M")})
     json.dump(alloc, open(ALLOC, "w"), indent=1)
     print(f"slot {k}: {old} -> {new} ({args.log})")
+    sys.exit(0)
+if args.t5slot:
+    cdir = Path("runs/pilot2/cslots")
+    cdir.mkdir(parents=True, exist_ok=True)
+    mk = cdir / "t5slot.done"
+    o1 = json.load(open("runs/o1/summary.json")) if os.path.exists("runs/o1/summary.json") else {}
+    rel = o1.get("t5", {}).get("rel")
+    if rel is None or rel < 10:
+        mk.write_text(f"{time.strftime('%Y-%m-%d %H:%M')} condition not met (O1 T5 true vs own: {rel})\n")
+        print(f"t5slot: O1 T5 true-vs-own reduction {rel}: below 10% or missing; not run (LOG-015)", flush=True)
+        sys.exit(0)
+    it = "c4_unc_t5tt_s0"
+    print(f"t5slot: {it} (O1 T5 reduction {rel:+.1f}%; LOG-015)", flush=True)
+    execute(it)
+    mk.write_text(f"{time.strftime('%Y-%m-%d %H:%M')} {it}\n")
+    print(f"t5slot: {it} finished", flush=True)
     sys.exit(0)
 if args.cslot:
     cdir = Path("runs/pilot2/cslots")
@@ -330,7 +349,12 @@ while len(alloc["items"]) < args.slot:
 # the T0 mean at seed 0 gets its seed-1 replication here, unless this slot holds a seed-1 replication
 if args.slot >= 2 and not (alloc["items"][args.slot - 1] or "").count("_s1"):
     done_items = [alloc["items"][j] for j in range(args.slot - 1) if (SLOTS / f"slot{j + 1}.done").exists()]
-    named = [x for x in done_items if x and x.endswith("_s0") and x.rsplit("_s", 1)[0] in VERSIONS]
+    early = []  # LOG-015: versions run in the early candidate slots (cslot / t5slot markers)
+    for mkf in sorted(Path("runs/pilot2/cslots").glob("*.done")) if Path("runs/pilot2/cslots").exists() else []:
+        parts = mkf.read_text().split()
+        if len(parts) >= 3:
+            early.append(parts[2])
+    named = [x for x in done_items + early if x and x.endswith("_s0") and x.rsplit("_s", 1)[0] in VERSIONS]
     # LOG-013: round-1 candidates evaluated after slot 1 decided (weight space) are checked too
     late = sorted([c for c in ROUND1 if c not in alloc.get("screening", {}) and gain(c) is not None and seed1_item(c)],
                   key=lambda c: -gain(c))
