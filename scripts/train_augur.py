@@ -127,6 +127,11 @@ PCGRAD = os.environ.get("AUGUR_PCGRAD", "0") == "1"
 LANG_W = float(os.environ.get("AUGUR_LANG_CONTRAST", "0"))
 LANG_MARGIN = float(os.environ.get("AUGUR_LANG_MARGIN", "0.1"))
 UNC_W = float(os.environ.get("AUGUR_UNC", "0"))
+# O2 (LOG-016; analysis, not a candidate): AUGUR_MIX_TRUE=p, TT only -- in training, each sample whose
+# 1 s future exists is conditioned on the TRUE future target with probability p (own imagination
+# otherwise), so the action expert learns to use accurate foresight. Evaluation is unchanged.
+MIX_P = float(os.environ.get("AUGUR_MIX_TRUE", "0"))
+assert not (MIX_P > 0 and FS_MODE != "tt"), "AUGUR_MIX_TRUE needs TT mode"
 assert not (PCGRAD and os.environ.get("AUGUR_FS_DETACH", "0") == "1"), "PCGrad and detach exclude each other"
 assert not (UNC_W > 0 and FS_MODE != "tt"), "AUGUR_UNC needs TT mode"
 assert not (FS_TARGET == "none" and (PCGRAD or LANG_W > 0 or UNC_W > 0)), "candidates need a foresight target"
@@ -298,10 +303,21 @@ def setup_foresight(policy):
     orig_forward = policy.forward
 
     def forward_with_foresight(self, batch, noise=None, time=None, reduction="mean"):
-        loss, d = orig_forward(batch, noise=noise, time=time, reduction=reduction)
+        pre = None
+        if MIX_P > 0 and self.training and "augur_index" in batch:  # O2: targets first, then mix
+            pre = foresight_targets(batch["augur_index"])
+            m = pre[1] & (torch.rand(pre[1].shape[0], device=pre[1].device) < MIX_P)
+            fs._mix = (m, pre[0].detach())
+        try:
+            loss, d = orig_forward(batch, noise=noise, time=time, reduction=reduction)
+        finally:
+            fs._mix_last = fs._mix
+            fs._mix = None
         if not self.training or "augur_index" not in batch:
             return loss, d
-        tgt, valid = foresight_targets(batch["augur_index"])
+        tgt, valid = pre if pre is not None else foresight_targets(batch["augur_index"])
+        if pre is not None:
+            d["mix_share"] = float(fs._mix_last[0].float().mean())
         z_hat = fs.last_pred
         fl = AF.foresight_loss(fs, tgt, valid)
         aux = FS_LAMBDA * fl
@@ -368,6 +384,8 @@ def setup_foresight(policy):
         msg += f"; candidate: language-contrastive foresight w={LANG_W} margin={LANG_MARGIN}"
     if UNC_W > 0:
         msg += f"; candidate: uncertainty-gated imagination w={UNC_W}"
+    if MIX_P > 0:
+        msg += f"; O2: conditioned on the true future with p={MIX_P} in training"
     if INVAR_W > 0:
         msg += f"; remedy: appearance invariance w={INVAR_W} on {INVAR_FRAC:.0%} of the batch, view {INVAR_VIEW}"
     return fs, msg
@@ -473,7 +491,8 @@ def remedy_info():
             "cond_dropout": float(os.environ.get("AUGUR_COND_DROPOUT", "0")) or None,
             "horizon": HORIZON, "t0c_w": T0C_W or None, "pcgrad": PCGRAD, "lang_contrast": LANG_W or None,
             "lang_margin": LANG_MARGIN if LANG_W > 0 else None, "unc_w": UNC_W or None,
-            "unc_tau": float(os.environ.get("AUGUR_UNC_TAU", "0.05")) if UNC_W > 0 else None}
+            "unc_tau": float(os.environ.get("AUGUR_UNC_TAU", "0.05")) if UNC_W > 0 else None,
+            "mix_true": MIX_P or None}
 
 
 def foresight_targets(index):

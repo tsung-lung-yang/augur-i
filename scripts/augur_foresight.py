@@ -61,6 +61,7 @@ class Foresight(nn.Module):
         self._cond = None
         self._keep = None  # (B,) bool: which samples keep their conditioning tokens (None = all)
         self._w = None  # (B,) imagination weight from the predicted foresight error (unc only)
+        self._mix = None  # O2 (LOG-016), training only: (mask (B,), true target) -> condition on the truth
         self.last_ehat = None
         self._q0 = None
         self.last_pred = None
@@ -79,6 +80,14 @@ class Foresight(nn.Module):
         e = F.softplus(self.unc_head(h_q.float().mean(1))).squeeze(-1)
         self.last_ehat = e
         self._w = torch.sigmoid((self.unc_theta - e.detach()) / UNC_TAU)
+
+    def cond_source(self, z_hat):
+        """O2 (LOG-016): during training, samples in the mask are conditioned on the true future
+        instead of the imagined one. z_hat itself (and the foresight loss) is unchanged."""
+        if self._mix is None or not self.training:
+            return z_hat
+        m, t = self._mix
+        return torch.where(m[:, None, None], t.to(z_hat.dtype), z_hat)
 
     def cond_tokens(self, z_hat, dtype):
         t = self.cond_proj(z_hat) + self.cond_pos[None]
@@ -232,7 +241,7 @@ def install(policy, target: str, mode: str, k: int = 4, gated: bool = False, unc
             z_hat = fs.predict(queries_of(p_out))
             fs.set_unc(queries_of(p_out))
             fs.last_pred = z_hat
-            fs._cond = fs.cond_tokens(z_hat, prefix_embs.dtype)
+            fs._cond = fs.cond_tokens(fs.cond_source(z_hat), prefix_embs.dtype)
             try:
                 suffix_embs, suffix_pad, suffix_att = m.embed_suffix(x_t, time)
             finally:
@@ -252,7 +261,7 @@ def install(policy, target: str, mode: str, k: int = 4, gated: bool = False, unc
             p_out, _ = prefix_only(prefix_embs, prefix_pad, prefix_att)
             z_hat = fs.predict(queries_of(p_out))
             fs.set_unc(queries_of(p_out))
-            fs._cond = fs.cond_tokens(z_hat, prefix_embs.dtype)
+            fs._cond = fs.cond_tokens(fs.cond_source(z_hat), prefix_embs.dtype)
         try:
             suffix_embs, suffix_pad, suffix_att = m.embed_suffix(x_t, time)
         finally:
