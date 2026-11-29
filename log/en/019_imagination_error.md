@@ -66,7 +66,7 @@ Reasons:
 
 ### 2-2. Runs
 
-- `c4slot1` runs `c4_unc_t3tt_s0`, as defined in LOG-011.
+- `c4slot1` runs `c4_unc_t3tt_s0`, as defined in LOG-011, **only if S2-a holds for T3** (Section 3): at least 25% of the harm passes through the imagination, read from `runs/s2/summary.json`. This condition is fixed here, before S2 exists. Without it, after S1, C4 would have no shown path to act on. If the condition fails, or S2 is missing, `c4slot1` does nothing and `c4slot2` follows (seed 0 absent, so seed 1 does not run).
 - `c4slot2` runs its seed-1 version only if seed 0 is ≥ +3 over the T0 dev mean.
 
 They take the place of `cslot1` / `cslot2` in the queue; those two do nothing, since no candidate was selected. The predictions are those of LOG-011 Section 3 for C4, fixed before C4's result exists.

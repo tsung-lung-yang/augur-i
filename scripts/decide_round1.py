@@ -44,6 +44,8 @@ p.add_argument("--cslot", type=int, choices=(1, 2), help="LOG-013 early candidat
 p.add_argument("--early", metavar="ITEM", help="LOG-017: run a named version now (train + dev eval), marker <tag>")
 p.add_argument("--tag", help="marker name under runs/pilot2/cslots for --early")
 p.add_argument("--if_pass", metavar="ITEM", help="with --early: run only if ITEM scored >= +3 over the T0 mean")
+p.add_argument("--if_s2", nargs=2, metavar=("MODEL", "SHARE"),
+               help="LOG-019: with --early, run only if runs/s2/summary.json gives MODEL a share >= SHARE")
 p.add_argument("--t5slot", action="store_true", help="LOG-015: c4_unc_t5tt_s0 if O1 shows true flow lowers T5 action error >= 10%")
 p.add_argument("--S", type=int, default=30000)
 p.add_argument("--cache", default="~/augur/data/foresight_cache")
@@ -306,6 +308,13 @@ if args.early:
     cdir = Path("runs/pilot2/cslots")
     cdir.mkdir(parents=True, exist_ok=True)
     mk = cdir / f"{args.tag}.done"
+    if args.if_s2:
+        s2 = json.load(open("runs/s2/summary.json")) if os.path.exists("runs/s2/summary.json") else {}
+        sh = s2.get(args.if_s2[0], {}).get("share")
+        if sh is None or not (sh >= float(args.if_s2[1])):
+            mk.write_text(f"{time.strftime('%Y-%m-%d %H:%M')} not-run: S2 share of {args.if_s2[0]} = {sh} below {args.if_s2[1]} or missing\n")
+            print(f"{args.tag}: S2 share {sh} for {args.if_s2[0]} below {args.if_s2[1]} or missing; {args.early} not run (LOG-019)", flush=True)
+            sys.exit(0)
     if args.if_pass:
         g0 = gain(args.if_pass)
         if g0 is None or g0 < 3:
