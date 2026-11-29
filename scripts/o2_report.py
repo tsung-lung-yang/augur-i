@@ -7,8 +7,9 @@ Registered predictions (LOG-016; full-chunk action MSE, primary):
   (a) true <= 0.9 x own      accurate foresight beats the model's own imagination by >= 10%
   (b) true <= 0.9 x off      accurate foresight beats no foresight by >= 10%
   (c) own  <= off            mixed training did not make the model's own imagination useless
-Usage: python scripts/o2_report.py
+Usage: python scripts/o2_report.py [--seed 1]   (seed 1: LOG-024; seed 0 output unchanged)
 """
+import argparse
 import csv
 import json
 import os
@@ -30,7 +31,10 @@ def table(path):
     return out
 
 
-o2, o1 = table("runs/o2/t5mix_s0/o1.csv"), table("runs/o1/t5_tt_s0/o1.csv")
+ap = argparse.ArgumentParser()
+ap.add_argument("--seed", type=int, default=0)
+SEED = ap.parse_args().seed
+o2, o1 = table(f"runs/o2/t5mix_s{SEED}/o1.csv"), table(f"runs/o1/t5_tt_s{SEED}/o1.csv")
 if o2 is None:
     print("O2 not run yet")
     raise SystemExit(0)
@@ -48,4 +52,4 @@ if o1:
     print(f"O2 own vs O1 own: {m['own']:.4f} vs {p['own']:.4f} (mixed training's cost to the model's own imagination)")
 os.makedirs("runs/o2", exist_ok=True)
 json.dump({"a": bool(a), "b": bool(b), "c": bool(c), **{k: float(v) for k, v in m.items()}},
-          open("runs/o2/summary.json", "w"), indent=1)
+          open("runs/o2/summary.json" if SEED == 0 else f"runs/o2/summary_s{SEED}.json", "w"), indent=1)
