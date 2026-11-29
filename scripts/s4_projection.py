@@ -1,0 +1,225 @@
+"""S4: does the appearance-induced shift of the imagination hurt the actions through the expert's
+sensitive directions? (LOG-028; links S2 and S3)
+
+Same validation rows, fixed action noise, views and view seeds as S2 (1,024 rows; colour jitter,
+RandConv, Gaussian pixel noise sd 0.03). For each row and view, dz = z(view) - z(clean), where z is
+the model's own imagination. The top-10 principal components V10 are those of the clean z over all
+rows (as in S3). dz is split into
+  top   = projection of dz onto V10
+  rest  = dz - top
+and, always with the CLEAN images, the imagination is replaced by
+  clean   z(clean)                (the model's own output)
+  z_only  z(clean) + dz           (= S2's z_only)
+  top     z(clean) + top
+  rest    z(clean) + rest
+Measure: action MSE (normalised; full chunk, first 5 steps). Per view, the harm of a condition is
+its mean MSE minus that of clean; harms and energies are POOLED over the three views (LOG-027 2-2).
+
+  python scripts/s4_projection.py --ckpt <TT pretrained_model> --out runs/s4/<name>
+  python scripts/s4_projection.py --report
+Registered predictions (LOG-028; T2-TT and T3-TT, seeds 0 and 1; each holds if it holds in at
+least 3 of these 4 models):
+  (S4-a) H_top >= H_rest        the 10-dimensional top part hurts at least as much as all the rest
+  (S4-b) (H_top / E_top) >= 3 x (H_rest / E_rest)   harm per unit squared shift, top vs rest
+where H = pooled harm and E = pooled mean squared norm of the part.
+"""
+import argparse
+import csv
+import json
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+
+p = argparse.ArgumentParser()
+p.add_argument("--ckpt")
+p.add_argument("--out")
+p.add_argument("--n", type=int, default=1024)
+p.add_argument("--batch", type=int, default=32)
+p.add_argument("--seed", type=int, default=20261128)
+p.add_argument("--k", type=int, default=10)
+p.add_argument("--report", action="store_true")
+p.add_argument("--cache", default="~/augur/data/foresight_cache")
+args = p.parse_args()
+VIEWS = ["jitter", "randconv", "noise"]
+CONDS = ["clean", "z_only", "top", "rest"]
+MODELS = ("t2_tt_s0", "t3_tt_s0", "t2_tt_s1", "t3_tt_s1")
+
+
+def pooled(rows, erows):
+    """Pooled harms and energies over the views; returns a dict (also used by the test)."""
+    H = {c: 0.0 for c in CONDS[1:]}
+    E = {"top": 0.0, "rest": 0.0}
+    per = {}
+    for v in VIEWS:
+        m = {c: np.mean([float(r["mse"]) for r in rows if r["view"] == v and r["cond"] == c]) for c in CONDS}
+        e = {k: np.mean([float(r[k]) for r in erows if r["view"] == v]) for k in ("e_top", "e_rest")}
+        per[v] = (m, e)
+        for c in CONDS[1:]:
+            H[c] += m[c] - m["clean"]
+        E["top"] += e["e_top"]
+        E["rest"] += e["e_rest"]
+    eff_top = H["top"] / E["top"] if E["top"] > 0 else float("nan")
+    eff_rest = H["rest"] / E["rest"] if E["rest"] > 0 else float("nan")
+    if H["rest"] <= 0 < H["top"]:
+        ratio = float("inf")
+    elif eff_rest > 0:
+        ratio = eff_top / eff_rest
+    else:
+        ratio = float("nan")
+    return {"H": H, "E": E, "per": per, "energy_share_top": E["top"] / (E["top"] + E["rest"]) if E["top"] + E["rest"] > 0 else float("nan"),
+            "harm_share_top": H["top"] / H["z_only"] if H["z_only"] > 0 else float("nan"),
+            "harm_share_rest": H["rest"] / H["z_only"] if H["z_only"] > 0 else float("nan"),
+            "ratio": ratio, "a": bool(H["top"] >= H["rest"]), "b": bool(ratio >= 3)}
+
+
+def report():
+    res = {}
+    for f in sorted(Path("runs/s4").glob("*/s4.csv")):
+        name = f.parent.name
+        rows = list(csv.DictReader(open(f)))
+        erows = list(csv.DictReader(open(f.parent / "energy.csv")))
+        r = pooled(rows, erows)
+        print(f"\n=== {name}")
+        print(f"  {'view':9s}" + "".join(f"{c:>10s}" for c in CONDS) + "    E_top    E_rest")
+        for v in VIEWS:
+            m, e = r["per"][v]
+            print(f"  {v:9s}" + "".join(f"{m[c]:10.4f}" for c in CONDS) + f"  {e['e_top']:.5f}  {e['e_rest']:.5f}")
+        H = r["H"]
+        print(f"  pooled harm: z_only {H['z_only']:+.4f}  top {H['top']:+.4f}  rest {H['rest']:+.4f}")
+        print(f"  share of the z_only harm: top {100 * r['harm_share_top']:.1f}%, rest {100 * r['harm_share_rest']:.1f}%; "
+              f"share of the squared shift in the top {args.k}: {100 * r['energy_share_top']:.1f}%")
+        print(f"  harm per unit squared shift, top / rest: {r['ratio']:.1f}")
+        res[name] = {k: (v if not isinstance(v, float) or np.isfinite(v) else str(v)) for k, v in r.items() if k != "per"}
+    print()
+    na = nb = n = 0
+    for t in MODELS:
+        if t in res:
+            n += 1
+            na += res[t]["a"]
+            nb += res[t]["b"]
+            print(f"(S4-a) {t}: top {res[t]['H']['top']:+.4f} vs rest {res[t]['H']['rest']:+.4f} -> {'holds' if res[t]['a'] else 'not shown'}")
+            print(f"(S4-b) {t}: ratio {res[t]['ratio']} -> {'holds' if res[t]['b'] else 'not shown'}")
+    if n:
+        print(f"\n(S4-a) {na}/{n} models -> {'holds' if n == 4 and na >= 3 else ('not shown' if n == 4 else 'incomplete')}")
+        print(f"(S4-b) {nb}/{n} models -> {'holds' if n == 4 and nb >= 3 else ('not shown' if n == 4 else 'incomplete')}")
+    os.makedirs("runs/s4", exist_ok=True)
+    json.dump(res, open("runs/s4/summary.json", "w"), indent=1, default=str)
+
+
+if args.report:
+    report()
+    sys.exit(0)
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import torch  # noqa: E402
+
+import augur_foresight as AF  # noqa: E402
+import offline_common as O  # noqa: E402
+import train_augur as TA  # noqa: E402
+
+out = Path(args.out)
+out.mkdir(parents=True, exist_ok=True)
+C = os.path.expanduser(args.cache)
+ds = O.dataset()
+pol, fs, pre = O.load(args.ckpt, ds)
+assert fs is not None and fs.mode == "tt", "S4 needs a TT checkpoint"
+valid = np.load(f"{C}/libero_valid.npy")
+rows, _ = O.demo_rows(ds, args.n, args.seed, valid=valid)
+rows = rows[np.random.default_rng(args.seed + 1).permutation(len(rows))]  # same rows and order as S2
+s_of = O.suite_of_task()
+print(f"S4 {fs.target}-tt: {len(rows)} rows, views {VIEWS}, top {args.k} components", flush=True)
+
+
+def view_images(x, v, vi, b0):  # identical to s2_paths.py
+    torch.manual_seed(1000 + 100 * vi + b0)
+    if v == "jitter":
+        return TA._jitter(x, TA.INVAR_JITTER).clamp(0, 1)
+    if v == "randconv":
+        return TA._randconv(x).clamp(0, 1)
+    g = torch.Generator().manual_seed(2000 + 100 * vi + b0)
+    return (x + 0.03 * torch.randn(x.shape, generator=g)).clamp(0, 1)
+
+
+def split(dz, V):
+    """dz (n, ...) and orthonormal rows V (k, D): returns (top, rest) with the shape of dz."""
+    f = dz.reshape(dz.shape[0], -1)
+    top = (f @ V.T) @ V
+    return top.view_as(dz), (f - top).view_as(dz)
+
+
+starts = list(range(0, len(rows), args.batch))
+Zc, DZ = [], {v: [] for v in VIEWS}
+for b0 in starts:  # pass 1: own imagination for the clean images and for each view
+    rb = rows[b0: b0 + args.batch]
+    raw = O.raw_items(ds, rb)
+    noise = O.fixed_noise(pol, rb)
+    store = {}
+
+    def capture(key):
+        def h(z, images):
+            store[key] = z.detach().float().clone()
+            return z
+        return h
+
+    AF.ZHAT_HOOK = capture("clean")
+    O.actions(pol, O.make_batch(pre, raw), noise)
+    for vi, v in enumerate(VIEWS):
+        rv = dict(raw)
+        rv[O.CAM] = view_images(raw[O.CAM], v, vi, b0)
+        rv[O.CAM2] = view_images(raw[O.CAM2], v, vi, b0 + 1)
+        AF.ZHAT_HOOK = capture(v)
+        O.actions(pol, O.make_batch(pre, rv), noise)
+    AF.ZHAT_HOOK = None
+    Zc.append(store["clean"].cpu())
+    for v in VIEWS:
+        DZ[v].append((store[v] - store["clean"]).cpu())
+    if (b0 // args.batch) % 8 == 0:
+        print(f"  pass 1 {b0 + len(rb)}/{len(rows)}", flush=True)
+
+Zf = torch.cat([z.reshape(z.shape[0], -1) for z in Zc])
+_, S, Vh = torch.linalg.svd(Zf - Zf.mean(0, keepdim=True), full_matrices=False)
+V = Vh[: args.k].contiguous()
+print(f"PCA done: D = {Zf.shape[1]}, top-{args.k} variance share {float((S[:args.k] ** 2).sum() / (S ** 2).sum()):.3f}", flush=True)
+Vd = V.to(O.dev)
+
+f = open(out / "s4.csv", "w", newline="")
+w = csv.writer(f)
+w.writerow(["row", "suite", "view", "cond", "mse", "mse5"])
+fe = open(out / "energy.csv", "w", newline="")
+we = csv.writer(fe)
+we.writerow(["row", "view", "e_top", "e_rest"])
+for bi, b0 in enumerate(starts):  # pass 2: clean images, imagination replaced
+    rb = rows[b0: b0 + args.batch]
+    raw = O.raw_items(ds, rb)
+    noise = O.fixed_noise(pol, rb)
+    y = O.make_batch(pre, raw)
+    zc = Zc[bi].to(O.dev)
+
+    def run(zp):
+        AF.ZHAT_HOOK = lambda zz, im: zp.to(zz.dtype)
+        a = O.actions(pol, y, noise)
+        AF.ZHAT_HOOK = None
+        return O.action_mse(a, y), O.action_mse(a, y, first=5)
+
+    base = run(zc)
+    for v in VIEWS:
+        dz = DZ[v][bi].to(O.dev)
+        top, rest = split(dz, Vd)
+        et = (top.reshape(top.shape[0], -1) ** 2).sum(1).cpu().numpy()
+        er = (rest.reshape(rest.shape[0], -1) ** 2).sum(1).cpu().numpy()
+        res = {"clean": base, "z_only": run(zc + dz), "top": run(zc + top), "rest": run(zc + rest)}
+        for i, r in enumerate(rb):
+            su = s_of.get(raw["task"][i].strip().lower(), "unknown")
+            for c in CONDS:
+                w.writerow([int(r), su, v, c, f"{res[c][0][i]:.6f}", f"{res[c][1][i]:.6f}"])
+            we.writerow([int(r), v, f"{et[i]:.8f}", f"{er[i]:.8f}"])
+    f.flush()
+    fe.flush()
+    if bi % 8 == 0:
+        print(f"  pass 2 batch {bi + 1}/{len(starts)}", flush=True)
+f.close()
+fe.close()
+(out / "done").write_text("ok\n")
+print("done", flush=True)
