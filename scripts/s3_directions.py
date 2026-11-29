@@ -61,7 +61,7 @@ def report():
         s1, r1 = inc("struct", "1.0"), inc("random", "1.0")
         res[name] = {"struct1": s1, "random1": r1, "top10": float(np.mean(top)), "low": float(np.mean(low)), "u_top10_share": float(share)}
     print()
-    for t in ("t2_tt_s0", "t3_tt_s0"):
+    for t in ("t2_tt_s0", "t3_tt_s0", "t2_tt_s1", "t3_tt_s1"):  # seed 1: LOG-023
         if t in res:
             r = res[t]
             a = r["struct1"] >= 3 * max(r["random1"], 1e-9)

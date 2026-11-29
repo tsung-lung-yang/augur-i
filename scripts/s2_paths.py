@@ -58,10 +58,10 @@ def report():
         print(f"  mean share via imagination: {100 * ms:.1f}%; views with full > clean: {pos}/3")
         res[name] = {"share": ms, "pos": pos}
     print()
-    for t in ("t3_tt_s0", "t5_tt_s0"):
+    for t in ("t3_tt_s0", "t5_tt_s0", "t3_tt_s1", "t5_tt_s1"):  # seed 1: LOG-023
         if t in res:
             print(f"(S2-a) {t}: share {100 * res[t]['share']:.1f}% -> {'holds' if res[t]['share'] >= 0.25 else 'not shown'}")
-    for t in ("t2_tt_s0", "t3_tt_s0", "t5_tt_s0"):
+    for t in ("t2_tt_s0", "t3_tt_s0", "t5_tt_s0", "t2_tt_s1", "t3_tt_s1", "t5_tt_s1"):
         if t in res:
             print(f"(S2-b) {t}: {res[t]['pos']}/3 views hurt -> {'holds' if res[t]['pos'] >= 2 else 'not shown'}")
     os.makedirs("runs/s2", exist_ok=True)
