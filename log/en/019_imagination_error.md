@@ -1,4 +1,4 @@
-# LOG-019: Conditional-analysis result; C4 run as an exploratory deviation; causal test A; gating ceiling B
+# LOG-019: Conditional-analysis and S1 results; C4 run as an exploratory deviation; S2 path decomposition; gating ceiling B
 
 > English version. The Chinese version is `log/019_imagination_error.md`, committed in the same commit. If they differ, this English version governs (`log/en/README.md`).
 
@@ -6,9 +6,9 @@
 - Previous: LOG-018 (`prereg-v13`, commit 48f8f12)
 - Status statement. At the commit of this log:
   - **The conditional analysis has been seen** (Section 1).
-  - S1 has run, but its report has not been looked at.
+  - **S1 has been seen** (Section 1b).
   - The CPU test of O2 has passed, and O2 is training.
-  - C4, test A and analysis B have not run.
+  - C4, S2 and analysis B have not run.
 
 ---
 
@@ -34,6 +34,25 @@ These are associations, and a hard scene can cause both the error and the failur
 
 Rule 1 needs both E3 (b) and E4 for T3, and E4 failed. Rule 2 has no input left. `choose_candidate` therefore selected nothing (`item: null`). Rule 3 is applied at slot 1, as registered.
 
+## 1b. S1 (LOG-017 Section 1): result
+
+Action-MSE increase when the imagined future is perturbed by isotropic noise:
+
+| cosine distance | T2-TT | T3-TT | T5-TT |
+|---|---|---|---|
+| 0.02 | +0.1% | +0.4% | — |
+| ≈ 0.07 | +0.4% | +0.3% | — |
+| ≈ 0.22 | +2.0% | +2.4% | — |
+| 0.32 / 0.50 / 0.65 | — | — | +2.8% / +7.4% / +13.5% |
+
+**S1-a is not shown** for T2 or T3. In O1, replacing the imagination with the true future (cosine distance 0.012 for T3) raised the action MSE by 9%. Random noise of twice that size raises it by 0.4%.
+
+The exploratory "fragile expert" reading of LOG-016 Section 2, which says the expert is sensitive to any change, is therefore **not supported**.
+
+Revised exploratory reading: the expert ignores most directions of its conditioning, and is sensitive only to specific, structured differences. Such a difference is what separates its own imagination from the true future, perhaps the model's own intended motion. This reading is tested by S2 (Section 3).
+
+S1-b (`d1_gate`) still runs as registered. Both curves are near flat at d = 0.02, so it has little power, and it is reported without weight.
+
 ## 2. C4 run anyway, as an exploratory deviation
 
 ### 2-1. Deviation
@@ -52,19 +71,38 @@ Reasons:
 
 They take the place of `cslot1` / `cslot2` in the queue; those two do nothing, since no candidate was selected. The predictions are those of LOG-011 Section 3 for C4, fixed before C4's result exists.
 
-## 3. Test A: causal check of imagination deviation (`AUGUR_ZNOISE`)
+## 3. Test A dropped; S2 path decomposition instead (`scripts/s2_paths.py`)
 
-### 3-1. Run
+### 3-1. Why test A was dropped
 
-T3-TT seed 0 is evaluated on the dev pilot list with noise added to its imagined future at test time:
+Test A, as first written in this log before it was committed, added isotropic noise (s = 0.2, d ≈ 0.02) to the imagination in closed loop. S1 shows such noise barely changes the actions, so A could not test whether imagination shifts cause failure. It is not run.
 
-z ← z + 0.2 · sd(z) · ε, from a dedicated generator.
+The switch `AUGUR_ZNOISE` remains in the code, off by default, and unused.
 
-This gives a cosine distance of about 0.02 from its own imagination (see S1), and the policy's own random numbers are unchanged. The run is `znoise_t3tt_s0` in `pilot2_report.py`.
+### 3-2. S2 setup
 
-### 3-2. Prediction
+S2 uses the same rows, action noise and pipeline as O1 (1,024 rows). Three appearance views of both cameras are generated once with fixed seeds, as in E1:
+- colour jitter;
+- RandConv;
+- pixel noise with sd 0.03.
 
-The dev Plus mean is **≥ 3 points below** T3-TT s0 ("vs start"). If it holds, a change in the imagination, with the scene unchanged, causes failure.
+For each view there are four conditions, with the same noise:
+- **clean**: clean images, own imagination;
+- **full**: perturbed images, imagination from the perturbed images;
+- **z_only**: clean images, imagination from the perturbed pass;
+- **img_only**: perturbed images, imagination from the clean pass.
+
+The share of the harm that passes through the imagination is (z_only − clean) / (full − clean).
+
+### 3-3. Predictions
+
+- **(S2-a)** For T3-TT and T5-TT, this share is ≥ 25% (mean over the views).
+- **(S2-b)** For each of T2, T3 and T5-TT, full > clean for at least 2 of the 3 views.
+
+### 3-4. Use
+
+- If S2-a holds, appearance changes hurt partly through the imagination, and gating it (C4, `d1_gate`) aims at a real path.
+- If the share is near 0, the D-line remedies have little to act on.
 
 ## 4. Analysis B: ceiling of gating (`scripts/gate_ceiling.py`)
 
@@ -86,7 +124,7 @@ It bounds how much a gate that falls back to TR could recover. It answers whethe
 
 ## 5. Order and timing
 
-- Test A runs right after O2, about 3.5 h.
+- S2 runs right after O2, about 1.5 h for the three TT models.
 - `c4slot1` and `c4slot2` go where `cslot1` and `cslot2` stand, after the texture-invariance remedy.
 - The C4 seeds then end on about 2026-12-02 and, if seed 0 passes, 2026-12-02 evening.
 - Slot 1 ends about 2026-12-03 evening, before the freeze when C4's seed 1 does not run.
