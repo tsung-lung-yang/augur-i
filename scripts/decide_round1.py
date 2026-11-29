@@ -41,6 +41,9 @@ p.add_argument("--show", action="store_true")
 p.add_argument("--override", nargs=2, metavar=("SLOT", "ITEM"))
 p.add_argument("--log", default=None, help="the log that registers the override item")
 p.add_argument("--cslot", type=int, choices=(1, 2), help="LOG-013 early candidate slot: 1 = seed 0, 2 = seed 1 if seed 0 >= +3")
+p.add_argument("--early", metavar="ITEM", help="LOG-017: run a named version now (train + dev eval), marker <tag>")
+p.add_argument("--tag", help="marker name under runs/pilot2/cslots for --early")
+p.add_argument("--if_pass", metavar="ITEM", help="with --early: run only if ITEM scored >= +3 over the T0 mean")
 p.add_argument("--t5slot", action="store_true", help="LOG-015: c4_unc_t5tt_s0 if O1 shows true flow lowers T5 action error >= 10%")
 p.add_argument("--S", type=int, default=30000)
 p.add_argument("--cache", default="~/augur/data/foresight_cache")
@@ -176,6 +179,10 @@ def decide():
               f"D-line signal: mean excess {ex:+.2f}, consistent pairs {cons:.0%} -> "
               f"{'d1_gate allocated' if 'd1_gate_t3tt_s0' in items else 'no d1_gate'}")
     reason += f"; LOG-011 candidate: {cand_item or 'none'} (rule {cand_rule})"
+    ran = [i for i in items if os.path.exists(f"runs/eval/pilot2/{i}/plus/results.csv")]
+    items = [i for i in items if i not in ran]  # LOG-017: versions already run early are not allocated again
+    if ran:
+        reason += f"; already run early: {ran}"
     return {"decided": time.strftime("%Y-%m-%d %H:%M"), "screening": {c: round(float(g), 2) for c, g in sc.items()},
             "missing": [c for c in ROUND1 if c not in sc], "d_excess": round(ex, 2), "d_consistent": round(cons, 2),
             "items": items, "reason": reason}
@@ -293,6 +300,22 @@ if args.override:
                                               "time": time.strftime("%Y-%m-%d %H:%M")})
     json.dump(alloc, open(ALLOC, "w"), indent=1)
     print(f"slot {k}: {old} -> {new} ({args.log})")
+    sys.exit(0)
+if args.early:
+    assert args.tag, "--tag"
+    cdir = Path("runs/pilot2/cslots")
+    cdir.mkdir(parents=True, exist_ok=True)
+    mk = cdir / f"{args.tag}.done"
+    if args.if_pass:
+        g0 = gain(args.if_pass)
+        if g0 is None or g0 < 3:
+            mk.write_text(f"{time.strftime('%Y-%m-%d %H:%M')} not-run: {args.if_pass} seed 0 {g0} below +3\n")
+            print(f"{args.tag}: {args.if_pass} = {g0}: below +3 over the T0 mean; {args.early} not run", flush=True)
+            sys.exit(0)
+    print(f"{args.tag}: {args.early} (LOG-017)", flush=True)
+    execute(args.early)
+    mk.write_text(f"{time.strftime('%Y-%m-%d %H:%M')} {args.early}\n")
+    print(f"{args.tag}: {args.early} finished", flush=True)
     sys.exit(0)
 if args.t5slot:
     cdir = Path("runs/pilot2/cslots")
