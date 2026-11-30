@@ -40,6 +40,12 @@ p.add_argument("--batch", type=int, default=32)
 p.add_argument("--seed", type=int, default=20261128)
 p.add_argument("--k", type=int, default=10)
 p.add_argument("--report", action="store_true")
+p.add_argument("--basis", choices=["pca", "jac"], default="pca",
+               help="jac (LOG-032): top-k right singular vectors of the action Jacobian d a / d z (the sensitive subspace S_k of LOG-029)")
+p.add_argument("--dir", default="runs/s4", help="report directory (runs/s4k for --basis jac)")
+p.add_argument("--jac_rows", type=int, default=256)
+p.add_argument("--jac_batch", type=int, default=8)
+p.add_argument("--probes", type=int, default=4)
 p.add_argument("--cache", default="~/augur/data/foresight_cache")
 args = p.parse_args()
 VIEWS = ["jitter", "randconv", "noise"]
@@ -74,9 +80,12 @@ def pooled(rows, erows):
             "ratio": ratio, "a": bool(H["top"] >= H["rest"]), "b": bool(ratio >= 3)}
 
 
+TAG = "S4k" if args.dir.rstrip("/").endswith("s4k") else "S4"
+
+
 def report():
     res = {}
-    for f in sorted(Path("runs/s4").glob("*/s4.csv")):
+    for f in sorted(Path(args.dir).glob("*/s4.csv")):
         name = f.parent.name
         rows = list(csv.DictReader(open(f)))
         erows = list(csv.DictReader(open(f.parent / "energy.csv")))
@@ -91,6 +100,10 @@ def report():
         print(f"  share of the z_only harm: top {100 * r['harm_share_top']:.1f}%, rest {100 * r['harm_share_rest']:.1f}%; "
               f"share of the squared shift in the top {args.k}: {100 * r['energy_share_top']:.1f}%")
         print(f"  harm per unit squared shift, top / rest: {r['ratio']:.1f}")
+        bj = json.load(open(f.parent / "basis.json")) if (f.parent / "basis.json").exists() else {}
+        if bj.get("basis") == "jac":
+            print(f"  basis {bj['basis']}: overlap with the top-{args.k} principal components {bj.get('overlap_pca', float('nan')):.2f} "
+                  f"(1 = same subspace, {args.k}/D = chance)")
         res[name] = {k: (v if not isinstance(v, float) or np.isfinite(v) else str(v)) for k, v in r.items() if k != "per"}
     print()
     na = nb = n = 0
@@ -99,13 +112,13 @@ def report():
             n += 1
             na += res[t]["a"]
             nb += res[t]["b"]
-            print(f"(S4-a) {t}: top {res[t]['H']['top']:+.4f} vs rest {res[t]['H']['rest']:+.4f} -> {'holds' if res[t]['a'] else 'not shown'}")
-            print(f"(S4-b) {t}: ratio {res[t]['ratio']} -> {'holds' if res[t]['b'] else 'not shown'}")
+            print(f"({TAG}-a) {t}: top {res[t]['H']['top']:+.4f} vs rest {res[t]['H']['rest']:+.4f} -> {'holds' if res[t]['a'] else 'not shown'}")
+            print(f"({TAG}-b) {t}: ratio {res[t]['ratio']} -> {'holds' if res[t]['b'] else 'not shown'}")
     if n:
-        print(f"\n(S4-a) {na}/{n} models -> {'holds' if n == 4 and na >= 3 else ('not shown' if n == 4 else 'incomplete')}")
-        print(f"(S4-b) {nb}/{n} models -> {'holds' if n == 4 and nb >= 3 else ('not shown' if n == 4 else 'incomplete')}")
-    os.makedirs("runs/s4", exist_ok=True)
-    json.dump(res, open("runs/s4/summary.json", "w"), indent=1, default=str)
+        print(f"\n({TAG}-a) {na}/{n} models -> {'holds' if n == 4 and na >= 3 else ('not shown' if n == 4 else 'incomplete')}")
+        print(f"({TAG}-b) {nb}/{n} models -> {'holds' if n == 4 and nb >= 3 else ('not shown' if n == 4 else 'incomplete')}")
+    os.makedirs(args.dir, exist_ok=True)
+    json.dump(res, open(f"{args.dir}/summary.json", "w"), indent=1, default=str)
 
 
 if args.report:
@@ -182,6 +195,55 @@ Zf = torch.cat([z.reshape(z.shape[0], -1) for z in Zc])
 _, S, Vh = torch.linalg.svd(Zf - Zf.mean(0, keepdim=True), full_matrices=False)
 V = Vh[: args.k].contiguous()
 print(f"PCA done: D = {Zf.shape[1]}, top-{args.k} variance share {float((S[:args.k] ** 2).sum() / (S ** 2).sum()):.3f}", flush=True)
+basis = {"basis": args.basis, "D": int(Zf.shape[1])}
+if args.basis == "jac":
+    # S_k (LOG-029): for random probes r, g = d(a . r)/dz = J^T r; E[g g^T] = J^T J summed over rows, so the
+    # top right singular vectors of the stacked g estimate those of the stacked Jacobians.
+    for prm in pol.parameters():
+        prm.requires_grad_(False)
+    G, gen = [], torch.Generator(device=O.dev).manual_seed(args.seed + 7)
+    jr = rows[: args.jac_rows]
+    for j0 in range(0, len(jr), args.jac_batch):
+        rb = jr[j0: j0 + args.jac_batch]
+        raw = O.raw_items(ds, rb)
+        noise = O.fixed_noise(pol, rb)
+        y = O.make_batch(pre, raw)
+        bi, off = divmod(j0, args.batch)
+        zc = Zc[bi][off: off + len(rb)].to(O.dev)
+        for _ in range(args.probes):
+            z = zc.clone().float().requires_grad_(True)
+            AF.ZHAT_HOOK = lambda zz, im, z=z: z.to(zz.dtype)
+            with torch.enable_grad():
+                images, img_masks, lt, lm, state = O.model_inputs(pol, y)
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=O.dev == "cuda"):
+                    a = pol.model.sample_actions(images, img_masks, lt, lm, state, noise=noise.clone())
+                a = a[..., :7].float()
+                r = torch.randn(a.shape, generator=gen, device=a.device)
+                try:
+                    (a * r).sum().backward()
+                except RuntimeError as err:  # no graph to z_hat, or out of memory
+                    AF.ZHAT_HOOK = None
+                    (out / "done").write_text(f"jac-unavailable: {str(err)[:200]}\n")
+                    print(f"S4k: backward failed ({str(err)[:200]}); skipped", flush=True)
+                    sys.exit(0)
+            AF.ZHAT_HOOK = None
+            g = z.grad
+            if g is None or not torch.isfinite(g).all() or float(g.abs().sum()) == 0:
+                (out / "done").write_text("jac-unavailable: no usable gradient of the actions w.r.t. z_hat\n")
+                print("S4k: no usable gradient (None, zero or non-finite); skipped", flush=True)
+                sys.exit(0)
+            G.append(g.reshape(len(rb), -1).detach().cpu())
+        if (j0 // args.jac_batch) % 8 == 0:
+            print(f"  jacobian probes {j0 + len(rb)}/{len(jr)}", flush=True)
+    Gm = torch.cat(G)
+    _, Sg, Vg = torch.linalg.svd(Gm, full_matrices=False)
+    Vj = Vg[: args.k].contiguous()
+    basis["overlap_pca"] = float((Vj @ V.T).pow(2).sum() / args.k)
+    basis["jac_top_share"] = float((Sg[: args.k] ** 2).sum() / (Sg ** 2).sum())
+    print(f"S_k done: {len(Gm)} probe gradients; overlap with PCA top-{args.k} {basis['overlap_pca']:.3f}; "
+          f"top-{args.k} share of J^T J {basis['jac_top_share']:.3f}", flush=True)
+    V = Vj
+json.dump(basis, open(out / "basis.json", "w"), indent=1)
 Vd = V.to(O.dev)
 
 f = open(out / "s4.csv", "w", newline="")

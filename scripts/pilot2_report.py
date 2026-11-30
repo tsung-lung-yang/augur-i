@@ -31,6 +31,7 @@ CAND = {  # name: (reference runs for "T0", start run)
     "m_drift_t3tr_s0": (T0REF, "t3_tr_s0"),
     "m_detach_t3tt_s0": (T0REF, "t3_tt_s0"),
     "m_invarrc_t3tr_s0": (T0REF, "t3_tr_s0"),
+    "m_invarrc_t3tt_s0": (T0REF, "t3_tt_s0"),  # LOG-032: exploratory, single seed, outside the slot allocation
     # LOG-009: freed-slot versions and T0-C
     "d1_gate_t3tt_s0": (T0REF, "t3_tt_s0"),
     "c5_dose_t3tr_s0": (T0REF, "t3_tr_s0"),
