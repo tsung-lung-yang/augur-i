@@ -16,6 +16,7 @@ Registered predictions (LOG-032):
          encode the scene: variance-weighted mean eta^2(task) >= 0.5 and > variance-weighted R^2(phase).
   (S5-b) TR models vs T3-TR s0: m_invar lowers the normalised jitter-view shift by >= 30%;
          m_invarrc lowers the normalised RandConv-view shift by >= 30%.
+  (S5-c) LOG-034: m_invarrc_t3tt_s0 lowers the normalised RandConv-view shift by >= 30% vs T3-TT s0.
 """
 import argparse
 import csv
@@ -115,15 +116,17 @@ def report():
                   f"-> {'holds' if ok else 'not shown'}")
     if n:
         print(f"(S5-a) {na}/{n} -> {'holds' if n == 4 and na >= 3 else ('not shown' if n == 4 else 'incomplete')}")
-    base = res.get("t3_tr_s0")
-    for name, view in (("m_invar_t3tr_s0", "jitter"), ("m_invarrc_t3tr_s0", "randconv")):
+    for name, view, bname, tag in (("m_invar_t3tr_s0", "jitter", "t3_tr_s0", "S5-b"),
+                                   ("m_invarrc_t3tr_s0", "randconv", "t3_tr_s0", "S5-b"),
+                                   ("m_invarrc_t3tt_s0", "randconv", "t3_tt_s0", "S5-c")):  # S5-c: LOG-034
+        base = res.get(bname)
         if base and name in res:
             b0, b1 = base["views"][view]["norm_shift"], res[name]["views"][view]["norm_shift"]
             red = 1 - b1 / b0 if b0 > 0 else float("nan")
-            print(f"(S5-b) {name}: {view} shift {b1:.4f} vs T3-TR s0 {b0:.4f} -> {100 * red:+.0f}% lower "
+            print(f"({tag}) {name}: {view} shift {b1:.4f} vs {bname} {b0:.4f} -> {100 * red:+.0f}% lower "
                   f"-> {'holds' if red >= 0.30 else 'not shown'}")
         elif name not in res:
-            print(f"(S5-b) {name}: not run yet")
+            print(f"({tag}) {name}: not run yet")
 
 
 if args.report:
