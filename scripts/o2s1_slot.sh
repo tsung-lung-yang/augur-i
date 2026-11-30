@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LOG-024: O2 on seed 1 in the time C4 leaves free. Runs only if c4slot1 did not run C4
+# LOG-024: O2 on seed 1 in the time C4 leaves free. LOG-031: with AUGUR_O2S1_FORCE=1 it runs before C4. Runs only if c4slot1 did not run C4
 # (its marker says "not-run") and training plus the offline test can end before the freeze.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -9,8 +9,10 @@ c4=runs/pilot2/cslots/c4slot1.done
 FREEZE=${AUGUR_FREEZE:-"2026-12-04 18:00"}
 NEED_H=${AUGUR_O2S1_H:-9.5}
 skip() { echo "$(date '+%Y-%m-%d %H:%M') not-run: $1" > "$mk"; echo "o2s1slot: $1; O2 seed 1 after 2026-12-05 (LOG-023)"; exit 0; }
-[ -f "$c4" ] || skip "c4slot1 marker missing"
-grep -q "not-run" "$c4" || skip "C4 used its slot"
+if [ "${AUGUR_O2S1_FORCE:-0}" != "1" ]; then  # LOG-031: forced, it runs before C4 regardless of C4
+  [ -f "$c4" ] || skip "c4slot1 marker missing"
+  grep -q "not-run" "$c4" || skip "C4 used its slot"
+fi
 end=$(( $(date +%s) + ${NEED_H%.*} * 3600 + 1800 ))
 [ "$end" -le "$(date -d "$FREEZE" +%s)" ] || skip "would end after the freeze ($FREEZE)"
 out=runs/train/pilot2/o2_t5mix_s1
