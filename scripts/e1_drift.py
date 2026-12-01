@@ -17,6 +17,16 @@ Registered prediction (E1): models that drift more, or are more appearance-sensi
 (Spearman over the 24 models); T3-R seed 0 is among the 3 most drifted or most sensitive.
 Exploratory: the seed-0 x pretraining comparison (LOG-008 Section 2b).
 
+LOG-039 extension (E1-k, registered before any asens value was computed): the same measures for
+three dev-only models, m_invar_t3tr_s0, m_invarrc_t3tr_s0 and t0c_s0 (runs/train/pilot2/<name>),
+and three readouts printed after the registered E1 output, which is unchanged:
+  k1  24 stage-1 models, held-out appearance: Spearman(asens, appear) is more negative than
+      Spearman(fsens, appear). Bootstrap over models of the difference, descriptive.
+  k2  every model with a dev-list result (exploratory, small n): the same comparison on the dev
+      appearance family.
+  k3  m_invarrc vs m_invar: asens(rc)/asens(invar) > fsens(rc)/fsens(invar), i.e. RandConv's larger
+      feature invariance shrinks once measured in action space. Descriptive: asens(rc) >= asens(invar).
+
   python scripts/e1_drift.py --run       # GPU, writes runs/e1/<model>.npz (resumable)
   python scripts/e1_drift.py --report    # CPU, writes nothing
 """
@@ -54,6 +64,7 @@ def run_dir(cond, seed):  # same mapping as make_pilot2_queue.py
 
 
 MODELS = [(c, s) for c in CONDS for s in (0, 1, 2)]
+EXTRA = ["m_invar_t3tr_s0", "m_invarrc_t3tr_s0", "t0c_s0"]  # LOG-039 (E1-k); dev-only models
 
 
 def run():
@@ -84,10 +95,10 @@ def run():
                     d[cam] = (x + 0.03 * torch.randn(x.shape, generator=gen)).clamp(0, 1)
             vb.append(d)
         views[v] = vb
-    for cond, seed in MODELS:
-        name = f"{cond}_s{seed}"
+    todo = [(f"{c}_s{s}", run_dir(c, s)) for c, s in MODELS] + [(n, f"runs/train/pilot2/{n}") for n in EXTRA]
+    for name, rd in todo:
         f = OUT / f"{name}.npz"
-        ck = f"{run_dir(cond, seed)}/checkpoints/{args.S:06d}/pretrained_model"
+        ck = f"{rd}/checkpoints/{args.S:06d}/pretrained_model"
         if f.exists():
             continue
         if not os.path.exists(f"{ck}/model.safetensors"):
@@ -197,6 +208,76 @@ def report():
     t0cka = [cka(t0[a], t0[b]) for a in t0 for b in t0 if a < b]
     if t0cka:
         print(f"\nreference: CKA between T0 seeds {np.mean(t0cka):.4f} (drift of a T0 seed = seed noise)")
+    report_k(rows)
+
+
+def dev_axes(path):
+    if not os.path.exists(path):
+        return None
+    return {tuple(r[k] for k in ("suite", "orig_task", "category", "task_ids_index", "rep")): int(r["success"])
+            for r in csv.DictReader(open(path)) if r["success"] != "error" and r["category"] in APPEAR}
+
+
+def sens(d):
+    return (np.mean([d[f"fsens_{v}"].mean() for v in VIEWS]), np.mean([d[f"asens_{v}"].mean() for v in VIEWS]))
+
+
+def report_k(rows):
+    """LOG-039, E1-k. Printed after the registered E1 output; changes none of it."""
+    print("\n=== E1-k (LOG-039): action-space vs feature-space appearance sensitivity")
+    ok = [r for r in rows if r["appear"] is not None]
+    if len(ok) >= 5:
+        ra, rf = spearman([r["asens"] for r in ok], [r["appear"] for r in ok]), spearman([r["fsens"] for r in ok], [r["appear"] for r in ok])
+        rng = np.random.default_rng(11)
+        diff = []
+        for _ in range(5000):
+            b = [ok[i] for i in rng.integers(0, len(ok), len(ok))]
+            ya = [r["appear"] for r in b]
+            if np.std(ya) == 0:
+                continue
+            diff.append(spearman([r["asens"] for r in b], ya) - spearman([r["fsens"] for r in b], ya))
+        lo, hi = np.nanpercentile(diff, [5, 95])
+        print(f"(k1) held-out appearance, n {len(ok)}: rho asens {ra:+.2f}, rho fsens {rf:+.2f}; "
+              f"difference {ra - rf:+.2f} [90% bootstrap {lo:+.2f}, {hi:+.2f}] -> {'holds' if ra < rf else 'not shown'}")
+    else:
+        print("(k1) fewer than 5 stage-1 models with held-out results")
+    names = [r["model"] for r in rows] + EXTRA
+    dev, sv = {}, {}
+    for n in names:
+        f = OUT / f"{n}.npz"
+        src = f"runs/eval/pilot2/{n}/plus/results.csv" if n in EXTRA else f"runs/eval/pilot/{n}/plus/results.csv"
+        a = dev_axes(src)
+        if a and f.exists():
+            dev[n], sv[n] = a, sens(dict(np.load(f)))
+    if len(dev) >= 5:
+        keys = set.intersection(*[set(a) for a in dev.values()])
+        app = {n: np.mean([100 * np.mean([a[k] for k in keys if k[2] == c]) for c in APPEAR]) for n, a in dev.items()}
+        ns = sorted(dev)
+        ra = spearman([sv[n][1] for n in ns], [app[n] for n in ns])
+        rf = spearman([sv[n][0] for n in ns], [app[n] for n in ns])
+        print(f"(k2) dev appearance, n {len(ns)} ({len(keys)} common episodes; exploratory): rho asens {ra:+.2f}, "
+              f"rho fsens {rf:+.2f} -> {'same ordering' if ra < rf else 'not shown'}")
+        for n in ns:
+            print(f"     {n:20s} appear {app[n]:5.1f}  fsens {sv[n][0]:.4f}  asens {sv[n][1]:.4f}")
+    else:
+        print(f"(k2) {len(dev)} models with dev results and E1 values; needs 5")
+    fi, fr = OUT / "m_invar_t3tr_s0.npz", OUT / "m_invarrc_t3tr_s0.npz"
+    if fi.exists() and fr.exists():
+        di, dr = dict(np.load(fi)), dict(np.load(fr))
+        (fsi, asi), (fsr, asr) = sens(di), sens(dr)
+        print(f"(k3) m_invarrc / m_invar: fsens ratio {fsr / fsi:.3f}, asens ratio {asr / asi:.3f} -> "
+              f"{'holds' if asr / asi > fsr / fsi else 'not shown'}; asens(rc) >= asens(invar): "
+              f"{'yes' if asr >= asi else 'no'} (descriptive)")
+        st = OUT / "t3_tr_s0.npz"
+        ds = dict(np.load(st)) if st.exists() else None
+        for v in VIEWS:
+            line = f"     {v:8s} fsens invar {di[f'fsens_{v}'].mean():.4f} rc {dr[f'fsens_{v}'].mean():.4f}   " \
+                   f"asens invar {di[f'asens_{v}'].mean():.4f} rc {dr[f'asens_{v}'].mean():.4f}"
+            if ds is not None:
+                line += f"   start (t3_tr_s0) fsens {ds[f'fsens_{v}'].mean():.4f} asens {ds[f'asens_{v}'].mean():.4f}"
+            print(line)
+    else:
+        print("(k3) m_invar or m_invarrc has no E1 values yet")
 
 
 if args.run:
