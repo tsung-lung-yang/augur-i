@@ -9,6 +9,10 @@ Plus mean). Readouts, each printed as "same direction" or "not":
   gate-dir la_fs4 - la_n1 >= 3                            (direction of the registered oracle gate, LOG-022 2-4)
 With about 44 episodes a difference has a 90% interval of roughly +-15 points: these are directions.
 The plain T3-TT s0 dev evaluation on the same episodes is printed for reference.
+Descriptive (LOG-042): fs4 - n1 and med4 - n1 by perturbation family (appearance: camera, light,
+background, noise; geometric: layout, initial state; language), about 6-25 episodes each. The
+diagnosis expects selection by imagination to help least on the appearance family, where the
+imagined future is most corrupted; no prediction is registered.
 
   python scripts/la_report.py
 """
@@ -74,6 +78,18 @@ def main():
         lo, hi = boot("fs4", "n1")
         g = m["fs4"] - m["n1"]
         print(f"(gate-dir) fs4 - n1 {g:+.1f} [90% bootstrap {lo:+.1f}, {hi:+.1f}] -> {'same direction' if g >= 3 else 'not'}")
+    fam = {"appearance": {"Camera Viewpoints", "Light Conditions", "Background Textures", "Sensor Noise"},
+           "geometric": {"Objects Layout", "Robot Initial States"}, "language": {"Language Instructions"}}
+    print("\n(descriptive, LOG-042) by perturbation family:")
+    for f, cats in fam.items():
+        ks = [x for x in keys if x[2] in cats]
+        if not ks:
+            continue
+        line = f"  {f:10s} n {len(ks):2d}  n1 {100 * np.mean([have['n1'][x] for x in ks]):5.1f}"
+        for c in ("fs4", "med4"):
+            if c in have:
+                line += f"   {c} - n1 {100 * (np.mean([have[c][x] for x in ks]) - np.mean([have['n1'][x] for x in ks])):+6.1f}"
+        print(line)
     print("\nExploratory, simulator as an oracle world model; not the registered R1-R4 tests of LOG-022 2-5.")
 
 
