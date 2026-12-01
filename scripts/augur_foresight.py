@@ -172,6 +172,31 @@ ZHAT_HOOK = None
 # untouched. 0 in every registered run.
 ZNOISE = float(_os.environ.get("AUGUR_ZNOISE", "0"))
 _ZGEN = {}
+# Analysis only (LOG-040, path B direction check of LOG-027 Section 5 / LOG-037 Section 4): at
+# evaluation, every call shifts each sample's imagined future by AUGUR_ZDIR_SIZE (absolute norm) along
+# a unit direction drawn per sample from a dedicated generator:
+#   AUGUR_ZDIR_MODE=sk    a random unit vector inside the subspace whose orthonormal rows are stored in
+#                         AUGUR_ZDIR (.npy, k x D; the sensitive subspace S_k of the model)
+#   AUGUR_ZDIR_MODE=rand  a random unit vector of the full D-dimensional space (equal norm)
+# Unset in every registered training and evaluation.
+ZDIR = _os.environ.get("AUGUR_ZDIR", "")
+ZDIR_SIZE = float(_os.environ.get("AUGUR_ZDIR_SIZE", "0"))
+ZDIR_MODE = _os.environ.get("AUGUR_ZDIR_MODE", "sk")
+_ZDIR = {}
+
+
+def zdir_shift(z_hat, basis, size, mode, gen):
+    """Shift each row of z_hat by `size` along a random unit direction (in span(basis) or in R^D)."""
+    import torch
+    n = z_hat.shape[0]
+    flat = z_hat.reshape(n, -1).float()
+    if mode == "sk":
+        g = torch.randn((n, basis.shape[0]), generator=gen, device=flat.device, dtype=torch.float32)
+        u = g @ basis
+    else:
+        u = torch.randn(flat.shape, generator=gen, device=flat.device, dtype=torch.float32)
+    u = u / u.norm(dim=1, keepdim=True).clamp_min(1e-12)
+    return (flat + size * u).reshape(z_hat.shape).to(z_hat.dtype)
 # Candidate C4 (not registered; LOG-011 if used): uncertainty-gated imagination, AUGUR_UNC in
 # train_augur.py. theta starts at AUGUR_UNC_THETA (default 0: imagination almost off at the start,
 # as for the zero gate); tau = AUGUR_UNC_TAU.
@@ -303,6 +328,14 @@ def install(policy, target: str, mode: str, k: int = 4, gated: bool = False, unc
                 g = _ZGEN[z_hat.device] = torch.Generator(device=z_hat.device).manual_seed(20261129)
             eps = torch.randn(z_hat.shape, generator=g, device=z_hat.device, dtype=torch.float32)
             z_hat = z_hat + (ZNOISE * z_hat.float().std() * eps).to(z_hat.dtype)
+        if ZDIR and ZDIR_SIZE > 0 and fs.mode == "tt":  # analysis only (LOG-040, path B check)
+            st = _ZDIR.get(z_hat.device)
+            if st is None:
+                import numpy as _np
+                b = torch.as_tensor(_np.load(ZDIR), dtype=torch.float32, device=z_hat.device)
+                assert b.shape[1] == z_hat[0].numel(), f"AUGUR_ZDIR basis has D={b.shape[1]}, z_hat has {z_hat[0].numel()}"
+                st = _ZDIR[z_hat.device] = (b, torch.Generator(device=z_hat.device).manual_seed(20261205))
+            z_hat = zdir_shift(z_hat, st[0], ZDIR_SIZE, ZDIR_MODE, st[1])
         fs.last_pred = z_hat
         fs.set_keep(bsize, device)
         fs._cond = fs.cond_tokens(z_hat, prefix_embs.dtype) if fs.mode == "tt" else None

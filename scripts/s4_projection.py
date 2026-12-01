@@ -47,6 +47,13 @@ p.add_argument("--jac_rows", type=int, default=256)
 p.add_argument("--jac_batch", type=int, default=8)
 p.add_argument("--probes", type=int, default=4)
 p.add_argument("--cache", default="~/augur/data/foresight_cache")
+# LOG-040 (path B direction check): store S_k and calibrate the shift size; registered S4/S4k runs leave these off
+p.add_argument("--save_basis", default=None, help="write the basis rows (k x D) to this .npy")
+p.add_argument("--calib", action="store_true", help="choose the size of a random unit shift inside the basis that raises "
+               "the offline action MSE by --calib_target (writes calib.json next to --save_basis)")
+p.add_argument("--calib_target", type=float, default=0.05)
+p.add_argument("--calib_rows", type=int, default=256)
+p.add_argument("--basis_only", action="store_true", help="stop after the basis (and calibration); no views, no pass 2")
 args = p.parse_args()
 VIEWS = ["jitter", "randconv", "noise"]
 CONDS = ["clean", "z_only", "top", "rest"]
@@ -178,7 +185,7 @@ for b0 in starts:  # pass 1: own imagination for the clean images and for each v
 
     AF.ZHAT_HOOK = capture("clean")
     O.actions(pol, O.make_batch(pre, raw), noise)
-    for vi, v in enumerate(VIEWS):
+    for vi, v in enumerate(VIEWS if not args.basis_only else []):
         rv = dict(raw)
         rv[O.CAM] = view_images(raw[O.CAM], v, vi, b0)
         rv[O.CAM2] = view_images(raw[O.CAM2], v, vi, b0 + 1)
@@ -186,7 +193,7 @@ for b0 in starts:  # pass 1: own imagination for the clean images and for each v
         O.actions(pol, O.make_batch(pre, rv), noise)
     AF.ZHAT_HOOK = None
     Zc.append(store["clean"].cpu())
-    for v in VIEWS:
+    for v in (VIEWS if not args.basis_only else []):
         DZ[v].append((store[v] - store["clean"]).cpu())
     if (b0 // args.batch) % 8 == 0:
         print(f"  pass 1 {b0 + len(rb)}/{len(rows)}", flush=True)
@@ -245,6 +252,53 @@ if args.basis == "jac":
     V = Vj
 json.dump(basis, open(out / "basis.json", "w"), indent=1)
 Vd = V.to(O.dev)
+if args.save_basis:  # LOG-040
+    np.save(args.save_basis, V.float().cpu().numpy())
+    print(f"basis ({basis['basis']}, {tuple(V.shape)}) saved to {args.save_basis}", flush=True)
+if args.calib:  # LOG-040: size of a random unit shift inside span(V) that raises the offline action MSE by the target
+    gen = torch.Generator(device=O.dev).manual_seed(20261205)
+    rms = float(Zf.norm(dim=1).mean())
+    grid, res = [0.001 * 2 ** i for i in range(12)], []  # 0.001 ... 2.048 x the mean norm of z
+    cb = [b for b in starts if b < args.calib_rows]
+    base_m, shift_m = 0.0, {c: 0.0 for c in grid}
+    for bi, b0 in enumerate(cb):
+        rb = rows[b0: b0 + args.batch]
+        raw = O.raw_items(ds, rb)
+        noise = O.fixed_noise(pol, rb)
+        y = O.make_batch(pre, raw)
+        zc = Zc[bi].to(O.dev)
+        AF.ZHAT_HOOK = lambda zz, im: zc.to(zz.dtype)
+        base_m += float(np.sum(O.action_mse(O.actions(pol, y, noise), y)))
+        g = torch.randn((zc.shape[0], Vd.shape[0]), generator=gen, device=O.dev)
+        u = g @ Vd.float()
+        u = (u / u.norm(dim=1, keepdim=True).clamp_min(1e-12)).reshape(zc.shape)
+        for c in grid:
+            zp = zc.float() + c * rms * u
+            AF.ZHAT_HOOK = lambda zz, im, zp=zp: zp.to(zz.dtype)
+            shift_m[c] += float(np.sum(O.action_mse(O.actions(pol, y, noise), y)))
+        AF.ZHAT_HOOK = None
+    res = [(c, shift_m[c] / base_m - 1) for c in grid]
+    c_star = None  # log-log interpolation between the bracketing grid points (the increase is ~quadratic in size)
+    for k, (c1, r1) in enumerate(res):
+        if r1 >= args.calib_target:
+            if k == 0 or res[k - 1][1] <= 0:
+                c_star = c1 * (args.calib_target / r1) ** 0.5
+            else:
+                c0, r0 = res[k - 1]
+                c_star = float(np.exp(np.log(c0) + (np.log(args.calib_target) - np.log(r0)) * (np.log(c1) - np.log(c0)) / (np.log(r1) - np.log(r0))))
+            break
+    cal = {"target": args.calib_target, "rms_norm_z": rms, "grid": [[c, r] for c, r in res],
+           "c": c_star if c_star is not None else grid[-1], "reached": c_star is not None}
+    cal["size"] = cal["c"] * rms
+    cpath = Path(args.save_basis).with_name("calib.json") if args.save_basis else out / "calib.json"
+    json.dump(cal, open(cpath, "w"), indent=1)
+    print("calibration: " + ", ".join(f"{c:g} x rms -> {100 * r:+.1f}%" for c, r in res)
+          + f"; size {cal['size']:.4f} ({cal['c']:.3f} x rms {rms:.4f}){'' if cal['reached'] else ' (target NOT reached: largest size)'}",
+          flush=True)
+if args.basis_only:
+    (out / "done").write_text("ok (basis only)\n")
+    print("done (basis only)", flush=True)
+    sys.exit(0)
 
 f = open(out / "s4.csv", "w", newline="")
 w = csv.writer(f)
