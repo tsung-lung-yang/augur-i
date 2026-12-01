@@ -33,6 +33,8 @@ p.add_argument("--env_type", default="libero_plus")
 p.add_argument("--suites", default="libero_spatial,libero_object,libero_goal,libero_10")
 p.add_argument("--categories", default=None, help="comma-separated subset of axes")
 p.add_argument("--limit", type=int, default=None, help="max episodes per suite (smoke tests)")
+p.add_argument("--every", type=int, default=1, help="keep every k-th row of each suite (exploratory subsets, LOG-041); "
+               "the batch then shrinks to the number of rows if that is smaller")
 p.add_argument("--batch", type=int, default=10)
 p.add_argument("--n_action_steps", type=int, default=5)
 p.add_argument("--no_amp", action="store_true")
@@ -56,13 +58,16 @@ results, t0 = [], time.time()
 for suite in args.suites.split(","):
     rows = [r for r in plan if r["suite"] == suite]
     rows.sort(key=lambda r: (int(r["orig_task"]), r["category"], int(r["task_ids_index"]), int(r["rep"])))
+    if args.every > 1:
+        rows = rows[:: args.every]
     if args.limit:
         rows = rows[: args.limit]
     if not rows:
         continue
+    bsz = min(args.batch, len(rows)) if args.every > 1 else args.batch
     spec = [[int(r["task_ids_index"]), int(r["rep"])] for r in rows]
     n_real = len(spec)
-    while len(spec) % args.batch:  # pad the last chunk; padded episodes are discarded
+    while len(spec) % bsz:  # pad the last chunk; padded episodes are discarded
         spec.append([spec[-1][0], spec[-1][1] + 1])
     sdir = out / suite
     sdir.mkdir()
@@ -74,13 +79,13 @@ for suite in args.suites.split(","):
     cmd = [
         sys.executable, str(here / "eval_mixed.py"),
         f"--policy.path={args.policy}", f"--env.type={args.env_type}", f"--env.task={suite}",
-        f"--eval.batch_size={args.batch}", f"--eval.n_episodes={args.batch}",
+        f"--eval.batch_size={bsz}", f"--eval.n_episodes={bsz}",
         f"--policy.n_action_steps={args.n_action_steps}", f"--policy.use_amp={str(not args.no_amp).lower()}",
         f"--seed={args.seed}", f"--env.observation_height={args.obs}", f"--env.observation_width={args.obs}",
         f"--output_dir={sdir / 'lerobot'}", *extra,
     ]
     ts = time.time()
-    print(f"\n== {suite}: {n_real} episodes ({len(spec) - n_real} padding), {len(spec) // args.batch} chunks", flush=True)
+    print(f"\n== {suite}: {n_real} episodes ({len(spec) - n_real} padding), {len(spec) // bsz} chunks", flush=True)
     with open(sdir / "lerobot.log", "w") as log:
         rc = subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
     if rc:
@@ -89,10 +94,10 @@ for suite in args.suites.split(","):
     succ = {}
     for t in info["per_task"]:
         for slot, s in enumerate(t["metrics"]["successes"]):
-            succ[int(t["task_id"]) * args.batch + slot] = "error" if s is None or s != s else int(bool(s))
+            succ[int(t["task_id"]) * bsz + slot] = "error" if s is None or s != s else int(bool(s))
     n_err = 0
     for k, r in enumerate(rows):
-        results.append({**r, "success": succ[k], "chunk": k // args.batch, "slot": k % args.batch})
+        results.append({**r, "success": succ[k], "chunk": k // bsz, "slot": k % bsz})
         n_err += succ[k] == "error"
     if n_err:
         print(f"   WARNING: {n_err} episodes errored (see CHUNK FAILED in {sdir / 'lerobot.log'})", flush=True)

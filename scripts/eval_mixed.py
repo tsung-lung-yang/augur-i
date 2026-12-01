@@ -81,6 +81,10 @@ def create_mixed(
             )
         if os.environ.get("AUGUR_DIAG_LANG"):
             fns = [_with_lang(f, os.environ["AUGUR_DIAG_LANG"]) for f in fns]
+        if os.environ.get("AUGUR_LOOKAHEAD"):  # exploratory (LOG-041): oracle lookahead methods per sub-env
+            import lookahead
+
+            fns = [lookahead.wrap_fn(f, i) for i, f in enumerate(fns)]
         out[c] = _LazyAsyncVectorEnv(fns)
         ENV_CHUNK[id(out[c])] = c
     if os.environ.get("AUGUR_DIAG_LANG"):
@@ -90,6 +94,14 @@ def create_mixed(
 
 
 ENV_CHUNK = {}  # id(vector env) -> chunk index (fs_log names its files by chunk)
+if os.environ.get("AUGUR_LOOKAHEAD"):  # ship the lookahead functions by value to the env workers
+    import sys as _sys
+
+    _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import cloudpickle as _cp
+    import lookahead as _la
+
+    _cp.register_pickle_by_value(_la)
 L.create_libero_envs = create_mixed
 
 # LIBERO-PRO suites (libero_<suite>_<axis>) keep the step limit of their base suite, as LIBERO-Plus
@@ -163,6 +175,11 @@ def _make_policy_augur(*args, **kwargs):
             import fs_log
 
             fs_log.install(E, policy, path, ENV_CHUNK)
+        if os.environ.get("AUGUR_LOOKAHEAD"):
+            assert not os.environ.get("AUGUR_FS_LOG"), "AUGUR_LOOKAHEAD and AUGUR_FS_LOG both set ZHAT_HOOK"
+            import lookahead
+
+            lookahead.install(E, policy, path)
     return policy
 
 
