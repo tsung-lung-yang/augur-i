@@ -13,17 +13,21 @@ main (right after the S_k basis of path B, which follows m_invar seed 1; before 
   la_in_n1        vanilla LIBERO dev (12 tasks x 4 initial states = 48 episodes), fs:1
   la_in_fs4       the same 48 episodes, fs:4
   la2_report      runs/eval/la2/report.txt
+inv (LOG-045; inserted right after la_in_fs4, so before la2_report):
+  la_inv_n1       LIBERO-Plus, the pilot's 44 episodes, m_invarrc_t3tt_s0 (an appearance-invariant TT policy), fs:1
+  la_inv_fs4      the same, fs:4 (its own imagination as the ruler)
 Every job runs through la_guard.py: a failure writes its marker and never blocks the queue.
 """
 import argparse
 import json
 
 p = argparse.ArgumentParser()
-p.add_argument("--part", choices=["smoke", "main"], required=True)
+p.add_argument("--part", choices=["smoke", "main", "inv"], required=True)
 args = p.parse_args()
 CK = "runs/train/pilot/t3_tt_s0/checkpoints/030000/pretrained_model"
 EVAL_ENV = {"HF_HUB_OFFLINE": "1", "MUJOCO_GL": "egl", "GALLIUM_DRIVER": "d3d12"}
 BASIS = "runs/pathb/t3_tt_s0/basis.npy"
+CK_INV = "runs/train/pilot2/m_invarrc_t3tt_s0/checkpoints/030000/pretrained_model"
 R = "runs/eval/la2"
 
 
@@ -41,14 +45,16 @@ def vanilla(name, spec, extra):
                    {"AUGUR_LOOKAHEAD": spec})
 
 
-def plus(name, spec, extra, env, after=()):
-    return guarded(name, "augur-plus", f"python scripts/eval_plan.py --policy {CK} --phase pilot {extra} "
+def plus(name, spec, extra, env, after=(), ck=CK):
+    return guarded(name, "augur-plus", f"python scripts/eval_plan.py --policy {ck} --phase pilot {extra} "
                    f"--out {R}/{name}/plus", {"AUGUR_LOOKAHEAD": spec, **env}, after=after)
 
 
 if args.part == "smoke":
     jobs = [vanilla("la_in_smoke", "fs:2", " --suites libero_spatial --n_init 1 --batch 3"),
             plus("la_sk_smoke", "sk:2", "--every 10 --batch 11 --suites libero_spatial --limit 2", {"AUGUR_LA_BASIS": "random:10"})]
+elif args.part == "inv":
+    jobs = [plus(n, spec, "--every 10 --batch 11", {}, ck=CK_INV) for n, spec in (("la_inv_n1", "fs:1"), ("la_inv_fs4", "fs:4"))]
 else:
     jobs = [plus("la_sk4_t3tt_s0", "sk:4", "--every 10 --batch 11", {"AUGUR_LA_BASIS": BASIS},
                  after=["pathb_basis_t3tt_s0"]),

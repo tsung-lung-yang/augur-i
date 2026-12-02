@@ -5,6 +5,12 @@
              than the full imagined future)
   indist-dir vanilla LIBERO dev, 48 episodes: (fs4 - n1) in distribution > (fs4 - n1) on LIBERO-Plus
              (selection by imagination helps more where the imagination is accurate)
+  inv-dir    LIBERO-Plus, the pilot's episodes, m_invarrc_t3tt_s0 (LOG-045): (fs4 - n1) >= 0 and
+             > (fs4 - n1) of T3-TT s0 (an appearance-invariant imagination is a better ruler)
+Section-3 criterion of LOG-045 ("the reasoning line points up"), printed at the end:
+  at least two of sk-dir, indist-dir, inv-dir hold; or one of the three gains (sk4 - n1, in-distribution
+  fs4 - n1, invariant fs4 - n1) is >= +3 episodes net while none is <= -3 episodes net;
+  and candidate diversity (LOG-043) is not "little room to choose"
 Each is printed as "same direction" or "not", with a 90% bootstrap interval over episodes. With
 about 44-48 episodes an interval is roughly +-12 to 15 points: these are directions, not tests.
 In distribution, T3-TT s0 may be near its ceiling, which leaves little room for any gain.
@@ -101,6 +107,43 @@ def main():
             print(f"(indist-dir) in distribution > LIBERO-Plus -> {'same direction' if g > plus_gap[0] else 'not'}")
     else:
         print("Vanilla LIBERO: not enough runs")
+    print()
+    ia, ib = load_plus(f"{R}/la_inv_fs4/plus/results.csv"), load_plus(f"{R}/la_inv_n1/plus/results.csv")
+    inv = None
+    if ia and ib:
+        k = sorted(set(ia) & set(ib))
+        g, lo, hi = diff(ia, ib, k)
+        inv = (g, len(k))
+        print(f"LIBERO-Plus, m_invarrc_t3tt_s0, {len(k)} common episodes: n1 {100 * np.mean([ib[x] for x in k]):.1f}  "
+              f"fs4 {100 * np.mean([ia[x] for x in k]):.1f}")
+        print(f"  fs4 - n1 {g:+.1f} [90% {lo:+.1f}, {hi:+.1f}]")
+        if plus_gap:
+            print(f"(inv-dir) fs4 - n1 >= 0 and > T3-TT's {plus_gap[0]:+.1f} -> "
+                  f"{'same direction' if g >= 0 and g > plus_gap[0] else 'not'}")
+    else:
+        print("m_invarrc_t3tt lookahead: not enough runs")
+    # LOG-045 Section 3 criterion
+    print()
+    dirs, gains = [], []
+    if sk and n1 and fs4:
+        dirs.append(g1 > 0 and g1 > g2)
+        gains.append((g1, len(sorted(set(sk) & set(n1) & set(fs4)))))
+    if a and b and plus_gap:
+        kk = sorted(set(a) & set(b))
+        gi = diff(a, b, kk)[0]
+        dirs.append(gi > plus_gap[0])
+        gains.append((gi, len(kk)))
+    if inv and plus_gap:
+        dirs.append(inv[0] >= 0 and inv[0] > plus_gap[0])
+        gains.append(inv)
+    net = [round(gv * nk / 100) for gv, nk in gains]  # net episodes
+    cd = "unknown"
+    if os.path.exists("runs/cand_div/report.txt"):
+        t = open("runs/cand_div/report.txt").read()
+        cd = "little" if "PRIMARY" in t and "little room to choose" in t.split("PRIMARY", 1)[1] else "ok"
+    up = (sum(dirs) >= 2 or (any(x >= 3 for x in net) and not any(x <= -3 for x in net))) and cd != "little"
+    print(f"(LOG-045 criterion) readouts available {len(dirs)}/3, same direction {sum(dirs)}, net episodes {net}, "
+          f"candidate diversity {cd} -> {'points up' if up and dirs else 'does not point up'}")
     print("\nExploratory, simulator as an oracle world model; not the registered R1-R4 tests of LOG-022 2-5.")
 
 
