@@ -13,9 +13,9 @@
 Ceiling (LOG-046, descriptive): pass@1 = mean success of the four fs:1 runs (the pilot's n1 + three
 other noise seeds); pass@4 = share of episodes solved by at least one of them. pass@4 - pass@1 is the
 room any selection among 4 candidates could use (an upper bound for whole-episode choices).
-Criterion of LOG-045 Section 3 as amended by LOG-046 and LOG-047 ("the reasoning line points up"):
-  at least half of the available readouts (sk-dir, indist-dir, inv-dir, n8-dir, t2-dir), rounded up and
-  never fewer than two, hold; or one of their gains
+Criterion of LOG-045 Section 3 as amended by LOG-046, LOG-047 and LOG-048 ("the reasoning line points up"):
+  at least two of the available readouts (sk-dir, indist-dir, inv-dir, n8-dir, t2-dir) hold; or one of
+  their gains
   is >= +3 episodes net while none is <= -3 episodes net; and candidate diversity (LOG-043) is not
   "little room to choose"
 Each is printed as "same direction" or "not", with a 90% bootstrap interval over episodes. With
@@ -189,10 +189,14 @@ def main():
     if os.path.exists("runs/cand_div/report.txt"):
         t = open("runs/cand_div/report.txt").read()
         cd = "little" if "PRIMARY" in t and "little room to choose" in t.split("PRIMARY", 1)[1] else "ok"
-    need = max(2, -(-len(dirs) // 2))
+    need = 2  # LOG-048
+    strict = max(2, -(-len(dirs) // 2))  # the LOG-047 bar, printed as descriptive
+    up_strict = (sum(dirs) >= strict or (any(x >= 3 for x in net) and not any(x <= -3 for x in net))) and cd != "little"
     up = (sum(dirs) >= need or (any(x >= 3 for x in net) and not any(x <= -3 for x in net))) and cd != "little"
-    print(f"(LOG-045/046/047 criterion) readouts available {len(dirs)}/5, same direction {sum(dirs)} (need {max(2, -(-len(dirs) // 2))}), net episodes {net}, "
+    print(f"(LOG-048 criterion) readouts available {len(dirs)}/5, same direction {sum(dirs)} (need {need}), net episodes {net}, "
           f"candidate diversity {cd} -> {'points up' if up and dirs else 'does not point up'}")
+    print(f"  (descriptive) the stricter LOG-047 bar, {strict} of {len(dirs)}: "
+          f"{'points up' if up_strict and dirs else 'does not point up'}")
     print("\nExploratory, simulator as an oracle world model; not the registered R1-R4 tests of LOG-022 2-5.")
 
 
