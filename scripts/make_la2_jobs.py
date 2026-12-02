@@ -1,0 +1,60 @@
+"""Jobs of the lookahead follow-ups (exploratory; LOG-043 Section 3).
+
+  python scripts/make_la2_jobs.py --part smoke > runs/queue/pilot2/la2_smoke.jsonl
+  python scripts/make_la2_jobs.py --part main  > runs/queue/pilot2/la2_main.jsonl
+  python scripts/queue_insert.py runs/queue/pilot2/pilot2.jsonl runs/queue/pilot2/la2_smoke.jsonl --after cand_div_report
+  python scripts/queue_insert.py runs/queue/pilot2/pilot2.jsonl runs/queue/pilot2/la2_main.jsonl --after pathb_basis_t3tt_s0
+
+smoke (2026-12-03 morning, about 15 min; a fault shows early and can be fixed):
+  la_in_smoke     vanilla LIBERO, fs:2, libero_spatial, 1 initial state x 3 dev tasks
+  la_sk_smoke     LIBERO-Plus, sk:2 with a random 10-dim basis, first 2 rows of libero_spatial
+main (right after the S_k basis of path B, which follows m_invar seed 1; before the freeze of LOG-043, 2026-12-05 03:00):
+  la_sk4_t3tt_s0  LIBERO-Plus, sk:4 with S_k (runs/pathb/t3_tt_s0/basis.npy), the pilot's 44 episodes
+  la_in_n1        vanilla LIBERO dev (12 tasks x 4 initial states = 48 episodes), fs:1
+  la_in_fs4       the same 48 episodes, fs:4
+  la2_report      runs/eval/la2/report.txt
+Every job runs through la_guard.py: a failure writes its marker and never blocks the queue.
+"""
+import argparse
+import json
+
+p = argparse.ArgumentParser()
+p.add_argument("--part", choices=["smoke", "main"], required=True)
+args = p.parse_args()
+CK = "runs/train/pilot/t3_tt_s0/checkpoints/030000/pretrained_model"
+EVAL_ENV = {"HF_HUB_OFFLINE": "1", "MUJOCO_GL": "egl", "GALLIUM_DRIVER": "d3d12"}
+BASIS = "runs/pathb/t3_tt_s0/basis.npy"
+R = "runs/eval/la2"
+
+
+def guarded(name, conda, inner, env, until="2026-12-10 00:00", after=()):
+    mk = f"{R}/{name}.done"
+    j = {"name": name, "conda": conda, "cmd": f'python scripts/la_guard.py --until "{until}" --marker {mk} -- {inner}',
+         "env": {**EVAL_ENV, **env}, "done": mk}
+    if after:
+        j["after"] = list(after)
+    return j
+
+
+def vanilla(name, spec, extra):
+    return guarded(name, "augur", f"python scripts/eval_dev_vanilla.py --ckpt {CK} --out {R}/{name}{extra}",
+                   {"AUGUR_LOOKAHEAD": spec})
+
+
+def plus(name, spec, extra, env, after=()):
+    return guarded(name, "augur-plus", f"python scripts/eval_plan.py --policy {CK} --phase pilot {extra} "
+                   f"--out {R}/{name}/plus", {"AUGUR_LOOKAHEAD": spec, **env}, after=after)
+
+
+if args.part == "smoke":
+    jobs = [vanilla("la_in_smoke", "fs:2", " --suites libero_spatial --n_init 1 --batch 3"),
+            plus("la_sk_smoke", "sk:2", "--every 10 --batch 11 --suites libero_spatial --limit 2", {"AUGUR_LA_BASIS": "random:10"})]
+else:
+    jobs = [plus("la_sk4_t3tt_s0", "sk:4", "--every 10 --batch 11", {"AUGUR_LA_BASIS": BASIS},
+                 after=["pathb_basis_t3tt_s0"]),
+            vanilla("la_in_n1", "fs:1", " --n_init 4 --batch 6"),
+            vanilla("la_in_fs4", "fs:4", " --n_init 4 --batch 6"),
+            {"name": "la2_report", "conda": "augur", "cmd": f"python scripts/la2_report.py > {R}/report.txt",
+             "done": f"{R}/report.txt", "after": ["la_sk4_t3tt_s0", "la_in_n1", "la_in_fs4"]}]
+for j in jobs:
+    print(json.dumps(j))

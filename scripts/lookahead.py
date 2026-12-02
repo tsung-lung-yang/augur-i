@@ -1,7 +1,7 @@
 """Oracle lookahead pilot (exploratory; LOG-041). Selection among N candidate action chunks with the
 SIMULATOR as a perfect world model, scored by the policy's own imagined future.
 
-Enabled by eval_mixed.py when AUGUR_LOOKAHEAD=<mode>:<N> is set, e.g. fs:4, med:4, fs:1.
+Enabled by eval_mixed.py when AUGUR_LOOKAHEAD=<mode>:<N> is set, e.g. fs:4, med:4, fs:1, sk:4.
 At every new action chunk (every n_action_steps env steps), for a TT foresight policy:
   1. N candidate chunks are sampled with independent noise from a dedicated generator
      (seed 20261206, reset at the start of each rollout). The imagined future z_hat is the same for
@@ -15,6 +15,11 @@ At every new action chunk (every n_action_steps env steps), for a TT foresight p
      mode med: no lookahead; the candidate with the smallest mean squared distance (normalised
      action space, whole chunk) to the other candidates (the medoid) is executed. It stands in for
      the policy's own likelihood, which a flow-matching policy does not provide.
+     mode sk (LOG-043): as fs, but the score keeps only the action-sensitive subspace S_k: both
+     z_hat and the target are normalised per token (as the cosine distance does), flattened, and
+     the squared norm of their difference projected on the rows of S_k (AUGUR_LA_BASIS, k x D,
+     the basis.npy of s4_projection.py --save_basis) is the score. Success still scores -1.
+     AUGUR_LA_BASIS=random:<k> draws a random orthonormal k x D basis (smoke tests only).
      N = 1: the single candidate is executed (the plain policy, with the generator's noise).
   3. The chosen chunk enters the action queue as usual (its first n_action_steps are executed).
 The executed course of an episode is the real one: lookahead steps use the raw LIBERO env
@@ -127,7 +132,15 @@ class Lookahead:
         import fs_targets
 
         self.E, self.AF, self.policy, self.mode, self.n = E, AF, policy, mode, n
-        self.T = fs_targets.Targets(policy, ckpt_dir) if mode == "fs" and n > 1 else None
+        self.T = fs_targets.Targets(policy, ckpt_dir) if mode in ("fs", "sk") and n > 1 else None
+        self.basis = None
+        if mode == "sk" and n > 1:
+            dev = next(policy.parameters()).device
+            spec = os.environ["AUGUR_LA_BASIS"]
+            if spec.startswith("random:"):
+                self.basis = int(spec.split(":")[1])  # built at the first call, once D is known
+            else:
+                self.basis = torch.from_numpy(np.load(spec)).float().to(dev)
         self.env = self.pre = self.post = self.env_pre = self.env_post = None
         self.gen = None
         self.z = None
@@ -208,7 +221,14 @@ class Lookahead:
                 res = env.call("la_rollout", acts)
                 env.call("la_restore")
                 tgt = self._targets(_stack([r[0] for r in res]))
-                s = self.AF.foresight_error(z, tgt.to(z.device)).float().cpu()
+                if self.mode == "sk":
+                    if isinstance(self.basis, int):
+                        g = torch.Generator().manual_seed(SEED)
+                        q = torch.linalg.qr(torch.randn(z[0].numel(), self.basis, generator=g))[0]
+                        self.basis = q.T.contiguous().to(z.device)
+                    s = sk_error(z, tgt.to(z.device), self.basis).cpu()
+                else:
+                    s = self.AF.foresight_error(z, tgt.to(z.device)).float().cpu()
                 succ = torch.tensor([r[1] for r in res])
                 s[succ] = -1.0
                 self.stats["succ_pick"] += int(succ.sum())
@@ -217,13 +237,21 @@ class Lookahead:
         return C[pick.to(C.device), torch.arange(b, device=C.device)]
 
 
+def sk_error(z, tgt, basis):
+    """Squared distance inside S_k between token-normalised z_hat and target: (B,)."""
+    zu = torch.nn.functional.normalize(z.float(), dim=-1).flatten(1)
+    tu = torch.nn.functional.normalize(tgt.float(), dim=-1).flatten(1)
+    assert zu.shape[1] == basis.shape[1], f"S_k basis has D={basis.shape[1]}, z_hat has {zu.shape[1]}"
+    return ((zu - tu) @ basis.T).pow(2).sum(1)
+
+
 def install(E, policy, ckpt_dir):
     spec = os.environ["AUGUR_LOOKAHEAD"]
     mode, n = spec.split(":")
     n = int(n)
-    assert mode in ("fs", "med") and n >= 1, f"AUGUR_LOOKAHEAD={spec}: use fs:<N> or med:<N>"
+    assert mode in ("fs", "med", "sk") and n >= 1, f"AUGUR_LOOKAHEAD={spec}: use fs:<N>, med:<N> or sk:<N>"
     if getattr(policy.model, "augur", None) is None or policy.model.augur.mode != "tt":
-        assert mode == "med" or n == 1, "fs lookahead needs a TT foresight policy"
+        assert mode == "med" or n == 1, "fs/sk lookahead needs a TT foresight policy"
     la = Lookahead(E, policy, ckpt_dir, mode, n)
     print(f"[lookahead] mode {mode}, N {n}, horizon {H_LA} steps, seed {SEED}", flush=True)
     return la
