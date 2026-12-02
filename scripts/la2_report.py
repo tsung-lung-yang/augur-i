@@ -7,10 +7,14 @@
              (selection by imagination helps more where the imagination is accurate)
   inv-dir    LIBERO-Plus, the pilot's episodes, m_invarrc_t3tt_s0 (LOG-045): (fs4 - n1) >= 0 and
              > (fs4 - n1) of T3-TT s0 (an appearance-invariant imagination is a better ruler)
-Section-3 criterion of LOG-045 ("the reasoning line points up"), printed at the end:
-  at least two of sk-dir, indist-dir, inv-dir hold; or one of the three gains (sk4 - n1, in-distribution
-  fs4 - n1, invariant fs4 - n1) is >= +3 episodes net while none is <= -3 episodes net;
-  and candidate diversity (LOG-043) is not "little room to choose"
+  n8-dir     LIBERO-Plus, the pilot's episodes (LOG-046): fs8 - n1 > 0 and > fs4 - n1 (more candidates help)
+Ceiling (LOG-046, descriptive): pass@1 = mean success of the four fs:1 runs (the pilot's n1 + three
+other noise seeds); pass@4 = share of episodes solved by at least one of them. pass@4 - pass@1 is the
+room any selection among 4 candidates could use (an upper bound for whole-episode choices).
+Criterion of LOG-045 Section 3 as amended by LOG-046 ("the reasoning line points up"), printed at the end:
+  at least two of the available readouts (sk-dir, indist-dir, inv-dir, n8-dir) hold; or one of their gains
+  is >= +3 episodes net while none is <= -3 episodes net; and candidate diversity (LOG-043) is not
+  "little room to choose"
 Each is printed as "same direction" or "not", with a 90% bootstrap interval over episodes. With
 about 44-48 episodes an interval is roughly +-12 to 15 points: these are directions, not tests.
 In distribution, T3-TT s0 may be near its ceiling, which leaves little room for any gain.
@@ -63,7 +67,7 @@ def diff(a, b, keys, seed=7):
 
 
 def main():
-    for n in ("la_sk4_t3tt_s0", "la_in_n1", "la_in_fs4"):
+    for n in ("la_sk4_t3tt_s0", "la_in_n1", "la_in_fs4", "la_inv_n1", "la_inv_fs4", "la_p4_s1", "la_p4_s2", "la_p4_s3", "la_fs8"):
         print(f"  {n:15s} {marker(n)}")
     print()
     # LIBERO-Plus: sk4 against the pilot's n1 and fs4 (same episodes, same candidate noise)
@@ -122,7 +126,28 @@ def main():
                   f"{'same direction' if g >= 0 and g > plus_gap[0] else 'not'}")
     else:
         print("m_invarrc_t3tt lookahead: not enough runs")
-    # LOG-045 Section 3 criterion
+    # LOG-046: ceiling and n8-dir
+    print()
+    seeds = [n1] + [load_plus(f"{R}/la_p4_s{i}/plus/results.csv") for i in (1, 2, 3)]
+    if all(seeds):
+        kk = sorted(set.intersection(*[set(x) for x in seeds]))
+        p1 = 100 * np.mean([np.mean([x[k] for x in seeds]) for k in kk])
+        p4 = 100 * np.mean([max(x[k] for x in seeds) for k in kk])
+        print(f"Ceiling (descriptive), {len(kk)} episodes: pass@1 {p1:.1f}  pass@4 {p4:.1f}  room {p4 - p1:+.1f}")
+    else:
+        print("Ceiling: not enough runs")
+    f8 = load_plus(f"{R}/la_fs8/plus/results.csv")
+    n8 = None
+    if f8 and n1 and fs4:
+        k8 = sorted(set(f8) & set(n1) & set(fs4))
+        g8, lo8, hi8 = diff(f8, n1, k8)
+        g4 = diff(fs4, n1, k8)[0]
+        n8 = (g8, len(k8), g4)
+        print(f"LIBERO-Plus fs8, {len(k8)} common episodes: fs8 - n1 {g8:+.1f} [90% {lo8:+.1f}, {hi8:+.1f}]")
+        print(f"(n8-dir) fs8 - n1 > 0 and > fs4 - n1 ({g4:+.1f}) -> {'same direction' if g8 > 0 and g8 > g4 else 'not'}")
+    else:
+        print(f"fs8: {marker('la_fs8')}")
+    # LOG-045 Section 3 criterion, amended by LOG-046
     print()
     dirs, gains = [], []
     if sk and n1 and fs4:
@@ -136,13 +161,16 @@ def main():
     if inv and plus_gap:
         dirs.append(inv[0] >= 0 and inv[0] > plus_gap[0])
         gains.append(inv)
+    if n8:
+        dirs.append(n8[0] > 0 and n8[0] > n8[2])
+        gains.append(n8[:2])
     net = [round(gv * nk / 100) for gv, nk in gains]  # net episodes
     cd = "unknown"
     if os.path.exists("runs/cand_div/report.txt"):
         t = open("runs/cand_div/report.txt").read()
         cd = "little" if "PRIMARY" in t and "little room to choose" in t.split("PRIMARY", 1)[1] else "ok"
     up = (sum(dirs) >= 2 or (any(x >= 3 for x in net) and not any(x <= -3 for x in net))) and cd != "little"
-    print(f"(LOG-045 criterion) readouts available {len(dirs)}/3, same direction {sum(dirs)}, net episodes {net}, "
+    print(f"(LOG-045/046 criterion) readouts available {len(dirs)}/4, same direction {sum(dirs)}, net episodes {net}, "
           f"candidate diversity {cd} -> {'points up' if up and dirs else 'does not point up'}")
     print("\nExploratory, simulator as an oracle world model; not the registered R1-R4 tests of LOG-022 2-5.")
 

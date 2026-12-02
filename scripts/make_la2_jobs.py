@@ -16,13 +16,17 @@ main (right after the S_k basis of path B, which follows m_invar seed 1; before 
 inv (LOG-045; inserted right after la_in_fs4, so before la2_report):
   la_inv_n1       LIBERO-Plus, the pilot's 44 episodes, m_invarrc_t3tt_s0 (an appearance-invariant TT policy), fs:1
   la_inv_fs4      the same, fs:4 (its own imagination as the ruler)
+map (LOG-046; inserted right after la_inv_fs4, so before la2_report):
+  la_p4_s1..s3    LIBERO-Plus, the pilot's 44 episodes, T3-TT s0, fs:1 with three other noise seeds;
+                  with the pilot's la_n1 they give pass@1 and pass@4 (the ceiling of any selection)
+  la_fs8          the same episodes, fs:8; skipped if candidate diversity reads "little room to choose"
 Every job runs through la_guard.py: a failure writes its marker and never blocks the queue.
 """
 import argparse
 import json
 
 p = argparse.ArgumentParser()
-p.add_argument("--part", choices=["smoke", "main", "inv"], required=True)
+p.add_argument("--part", choices=["smoke", "main", "inv", "map"], required=True)
 args = p.parse_args()
 CK = "runs/train/pilot/t3_tt_s0/checkpoints/030000/pretrained_model"
 EVAL_ENV = {"HF_HUB_OFFLINE": "1", "MUJOCO_GL": "egl", "GALLIUM_DRIVER": "d3d12"}
@@ -31,9 +35,9 @@ CK_INV = "runs/train/pilot2/m_invarrc_t3tt_s0/checkpoints/030000/pretrained_mode
 R = "runs/eval/la2"
 
 
-def guarded(name, conda, inner, env, until="2026-12-10 00:00", after=()):
+def guarded(name, conda, inner, env, until="2026-12-10 00:00", after=(), skip=""):
     mk = f"{R}/{name}.done"
-    j = {"name": name, "conda": conda, "cmd": f'python scripts/la_guard.py --until "{until}" --marker {mk} -- {inner}',
+    j = {"name": name, "conda": conda, "cmd": f'python scripts/la_guard.py --until "{until}" --marker {mk}{skip} -- {inner}',
          "env": {**EVAL_ENV, **env}, "done": mk}
     if after:
         j["after"] = list(after)
@@ -45,14 +49,18 @@ def vanilla(name, spec, extra):
                    {"AUGUR_LOOKAHEAD": spec})
 
 
-def plus(name, spec, extra, env, after=(), ck=CK):
+def plus(name, spec, extra, env, after=(), ck=CK, skip=""):
     return guarded(name, "augur-plus", f"python scripts/eval_plan.py --policy {ck} --phase pilot {extra} "
-                   f"--out {R}/{name}/plus", {"AUGUR_LOOKAHEAD": spec, **env}, after=after)
+                   f"--out {R}/{name}/plus", {"AUGUR_LOOKAHEAD": spec, **env}, after=after, skip=skip)
 
 
 if args.part == "smoke":
     jobs = [vanilla("la_in_smoke", "fs:2", " --suites libero_spatial --n_init 1 --batch 3"),
             plus("la_sk_smoke", "sk:2", "--every 10 --batch 11 --suites libero_spatial --limit 2", {"AUGUR_LA_BASIS": "random:10"})]
+elif args.part == "map":
+    jobs = [plus(f"la_p4_s{i}", "fs:1", "--every 10 --batch 11", {"AUGUR_LA_SEED": str(20261206 + i)}) for i in (1, 2, 3)]
+    jobs.append(plus("la_fs8", "fs:8", "--every 10 --batch 11", {},
+                     skip=' --skip-if runs/cand_div/report.txt PRIMARY "little room to choose"'))
 elif args.part == "inv":
     jobs = [plus(n, spec, "--every 10 --batch 11", {}, ck=CK_INV) for n, spec in (("la_inv_n1", "fs:1"), ("la_inv_fs4", "fs:4"))]
 else:

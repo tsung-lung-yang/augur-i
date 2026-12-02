@@ -33,7 +33,7 @@ import numpy as np
 import torch
 
 H_LA = 10
-SEED = 20261206
+SEED = int(os.environ.get("AUGUR_LA_SEED", "20261206"))  # LOG-046: other seeds for the pass@4 ceiling
 
 
 # ---------------------------------------------------------------- sub-env side (worker processes)
