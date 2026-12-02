@@ -8,11 +8,14 @@
   inv-dir    LIBERO-Plus, the pilot's episodes, m_invarrc_t3tt_s0 (LOG-045): (fs4 - n1) >= 0 and
              > (fs4 - n1) of T3-TT s0 (an appearance-invariant imagination is a better ruler)
   n8-dir     LIBERO-Plus, the pilot's episodes (LOG-046): fs8 - n1 > 0 and > fs4 - n1 (more candidates help)
+  t2-dir     LIBERO-Plus, the pilot's episodes, T2-TT s0 (LOG-047): (fs4 - n1) >= 0 and > (fs4 - n1) of
+             T3-TT s0 (a DINOv2 imagination is a better ruler)
 Ceiling (LOG-046, descriptive): pass@1 = mean success of the four fs:1 runs (the pilot's n1 + three
 other noise seeds); pass@4 = share of episodes solved by at least one of them. pass@4 - pass@1 is the
 room any selection among 4 candidates could use (an upper bound for whole-episode choices).
-Criterion of LOG-045 Section 3 as amended by LOG-046 ("the reasoning line points up"), printed at the end:
-  at least two of the available readouts (sk-dir, indist-dir, inv-dir, n8-dir) hold; or one of their gains
+Criterion of LOG-045 Section 3 as amended by LOG-046 and LOG-047 ("the reasoning line points up"):
+  at least half of the available readouts (sk-dir, indist-dir, inv-dir, n8-dir, t2-dir), rounded up and
+  never fewer than two, hold; or one of their gains
   is >= +3 episodes net while none is <= -3 episodes net; and candidate diversity (LOG-043) is not
   "little room to choose"
 Each is printed as "same direction" or "not", with a 90% bootstrap interval over episodes. With
@@ -67,7 +70,7 @@ def diff(a, b, keys, seed=7):
 
 
 def main():
-    for n in ("la_sk4_t3tt_s0", "la_in_n1", "la_in_fs4", "la_inv_n1", "la_inv_fs4", "la_p4_s1", "la_p4_s2", "la_p4_s3", "la_fs8"):
+    for n in ("la_sk4_t3tt_s0", "la_in_n1", "la_in_fs4", "la_inv_n1", "la_inv_fs4", "la_p4_s1", "la_p4_s2", "la_p4_s3", "la_fs8", "la_t2_n1", "la_t2_fs4"):
         print(f"  {n:15s} {marker(n)}")
     print()
     # LIBERO-Plus: sk4 against the pilot's n1 and fs4 (same episodes, same candidate noise)
@@ -147,7 +150,21 @@ def main():
         print(f"(n8-dir) fs8 - n1 > 0 and > fs4 - n1 ({g4:+.1f}) -> {'same direction' if g8 > 0 and g8 > g4 else 'not'}")
     else:
         print(f"fs8: {marker('la_fs8')}")
-    # LOG-045 Section 3 criterion, amended by LOG-046
+    # LOG-047: T2-TT as the ruler
+    ta, tb = load_plus(f"{R}/la_t2_fs4/plus/results.csv"), load_plus(f"{R}/la_t2_n1/plus/results.csv")
+    t2 = None
+    if ta and tb:
+        kt = sorted(set(ta) & set(tb))
+        gt, lot, hit = diff(ta, tb, kt)
+        t2 = (gt, len(kt))
+        print(f"LIBERO-Plus, T2-TT s0, {len(kt)} common episodes: n1 {100 * np.mean([tb[x] for x in kt]):.1f}  "
+              f"fs4 {100 * np.mean([ta[x] for x in kt]):.1f}  fs4 - n1 {gt:+.1f} [90% {lot:+.1f}, {hit:+.1f}]")
+        if plus_gap:
+            print(f"(t2-dir) fs4 - n1 >= 0 and > T3-TT's {plus_gap[0]:+.1f} -> "
+                  f"{'same direction' if gt >= 0 and gt > plus_gap[0] else 'not'}")
+    else:
+        print(f"T2-TT lookahead: {marker('la_t2_fs4')}")
+    # LOG-045 Section 3 criterion, amended by LOG-046 and LOG-047
     print()
     dirs, gains = [], []
     if sk and n1 and fs4:
@@ -164,13 +181,17 @@ def main():
     if n8:
         dirs.append(n8[0] > 0 and n8[0] > n8[2])
         gains.append(n8[:2])
+    if t2 and plus_gap:
+        dirs.append(t2[0] >= 0 and t2[0] > plus_gap[0])
+        gains.append(t2)
     net = [round(gv * nk / 100) for gv, nk in gains]  # net episodes
     cd = "unknown"
     if os.path.exists("runs/cand_div/report.txt"):
         t = open("runs/cand_div/report.txt").read()
         cd = "little" if "PRIMARY" in t and "little room to choose" in t.split("PRIMARY", 1)[1] else "ok"
-    up = (sum(dirs) >= 2 or (any(x >= 3 for x in net) and not any(x <= -3 for x in net))) and cd != "little"
-    print(f"(LOG-045/046 criterion) readouts available {len(dirs)}/4, same direction {sum(dirs)}, net episodes {net}, "
+    need = max(2, -(-len(dirs) // 2))
+    up = (sum(dirs) >= need or (any(x >= 3 for x in net) and not any(x <= -3 for x in net))) and cd != "little"
+    print(f"(LOG-045/046/047 criterion) readouts available {len(dirs)}/5, same direction {sum(dirs)} (need {max(2, -(-len(dirs) // 2))}), net episodes {net}, "
           f"candidate diversity {cd} -> {'points up' if up and dirs else 'does not point up'}")
     print("\nExploratory, simulator as an oracle world model; not the registered R1-R4 tests of LOG-022 2-5.")
 

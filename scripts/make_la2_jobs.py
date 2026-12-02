@@ -20,17 +20,23 @@ map (LOG-046; inserted right after la_inv_fs4, so before la2_report):
   la_p4_s1..s3    LIBERO-Plus, the pilot's 44 episodes, T3-TT s0, fs:1 with three other noise seeds;
                   with the pilot's la_n1 they give pass@1 and pass@4 (the ceiling of any selection)
   la_fs8          the same episodes, fs:8; skipped if candidate diversity reads "little room to choose"
+t2smoke (LOG-047; right after la_sk_smoke):
+  la_t2_smoke     LIBERO-Plus, T2-TT s0 (DINOv2 imagination), fs:2, first 2 rows of libero_spatial
+t2 (LOG-047; right after la_fs8):
+  la_t2_n1        LIBERO-Plus, the pilot's 44 episodes, T2-TT s0, fs:1
+  la_t2_fs4       the same, fs:4 (a DINOv2 imagination as the ruler)
 Every job runs through la_guard.py: a failure writes its marker and never blocks the queue.
 """
 import argparse
 import json
 
 p = argparse.ArgumentParser()
-p.add_argument("--part", choices=["smoke", "main", "inv", "map"], required=True)
+p.add_argument("--part", choices=["smoke", "main", "inv", "map", "t2smoke", "t2"], required=True)
 args = p.parse_args()
 CK = "runs/train/pilot/t3_tt_s0/checkpoints/030000/pretrained_model"
 EVAL_ENV = {"HF_HUB_OFFLINE": "1", "MUJOCO_GL": "egl", "GALLIUM_DRIVER": "d3d12"}
 BASIS = "runs/pathb/t3_tt_s0/basis.npy"
+CK_T2 = "runs/train/stage1/t2_tt_s0/checkpoints/030000/pretrained_model"
 CK_INV = "runs/train/pilot2/m_invarrc_t3tt_s0/checkpoints/030000/pretrained_model"
 R = "runs/eval/la2"
 
@@ -57,6 +63,10 @@ def plus(name, spec, extra, env, after=(), ck=CK, skip=""):
 if args.part == "smoke":
     jobs = [vanilla("la_in_smoke", "fs:2", " --suites libero_spatial --n_init 1 --batch 3"),
             plus("la_sk_smoke", "sk:2", "--every 10 --batch 11 --suites libero_spatial --limit 2", {"AUGUR_LA_BASIS": "random:10"})]
+elif args.part == "t2smoke":
+    jobs = [plus("la_t2_smoke", "fs:2", "--every 10 --batch 11 --suites libero_spatial --limit 2", {}, ck=CK_T2)]
+elif args.part == "t2":
+    jobs = [plus(n, spec, "--every 10 --batch 11", {}, ck=CK_T2) for n, spec in (("la_t2_n1", "fs:1"), ("la_t2_fs4", "fs:4"))]
 elif args.part == "map":
     jobs = [plus(f"la_p4_s{i}", "fs:1", "--every 10 --batch 11", {"AUGUR_LA_SEED": str(20261206 + i)}) for i in (1, 2, 3)]
     jobs.append(plus("la_fs8", "fs:8", "--every 10 --batch 11", {},
