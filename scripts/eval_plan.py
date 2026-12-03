@@ -35,6 +35,8 @@ p.add_argument("--categories", default=None, help="comma-separated subset of axe
 p.add_argument("--limit", type=int, default=None, help="max episodes per suite (smoke tests)")
 p.add_argument("--every", type=int, default=1, help="keep every k-th row of each suite (exploratory subsets, LOG-041); "
                "the batch then shrinks to the number of rows if that is smaller")
+p.add_argument("--offset", type=int, default=0, help="with --every k, start at row OFFSET of each suite "
+               "(LOG-051: episodes not used to choose the ruler); 0 = unchanged behaviour")
 p.add_argument("--batch", type=int, default=10)
 p.add_argument("--n_action_steps", type=int, default=5)
 p.add_argument("--no_amp", action="store_true")
@@ -59,7 +61,7 @@ for suite in args.suites.split(","):
     rows = [r for r in plan if r["suite"] == suite]
     rows.sort(key=lambda r: (int(r["orig_task"]), r["category"], int(r["task_ids_index"]), int(r["rep"])))
     if args.every > 1:
-        rows = rows[:: args.every]
+        rows = rows[args.offset:: args.every]
     if args.limit:
         rows = rows[: args.limit]
     if not rows:
