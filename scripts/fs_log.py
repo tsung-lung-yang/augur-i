@@ -17,6 +17,9 @@ Writes <dir>/c<chunk>.npz per rollout (chunk = eval_mixed chunk = results.csv "c
   step  (C,)   env step of each call
   done  (B, T) bool if the rollout returned it (first True = end of the episode), else absent
   success (B, T) likewise
+  swe   (C, B) only if AUGUR_SWE_BASIS=<k x D .npy> is set (W1, LOG-053): the error inside the
+        action-sensitive subspace S_k, lookahead.sk_error (token-normalised z_hat and target,
+        squared norm of their difference projected on the rows of S_k); NaN like err
 """
 import os
 from pathlib import Path
@@ -41,10 +44,14 @@ class Logger:
         self.out = Path(out_dir)
         self.out.mkdir(parents=True, exist_ok=True)
         self.env_chunk = env_chunk
+        self.basis = None
+        if os.environ.get("AUGUR_SWE_BASIS"):  # W1 (LOG-053); unset = unchanged behaviour
+            dev = next(policy.parameters()).device
+            self.basis = torch.from_numpy(np.load(os.environ["AUGUR_SWE_BASIS"])).float().to(dev)
         self.reset()
 
     def reset(self):
-        self.z, self.frames, self.err, self.znorm = [], [], [], []
+        self.z, self.frames, self.err, self.znorm, self.swe = [], [], [], [], []
 
     def hook(self, z_hat, images):
         c = len(self.z)
@@ -53,6 +60,7 @@ class Logger:
         self.z.append(zf)
         self.znorm.append(zf.norm(dim=-1).mean(-1).cpu().numpy())
         self.err.append(np.full(zf.shape[0], np.nan, np.float32))
+        self.swe.append(np.full(zf.shape[0], np.nan, np.float32))
         if self.T.target == "t5":
             now = fs_targets.to256(main)
             self.frames.append(now)
@@ -64,6 +72,10 @@ class Logger:
             if c >= self.h:
                 tgt = self.T.frame_target(main)
                 self.err[c - self.h] = self.AF.foresight_error(self.z[c - self.h], tgt).cpu().numpy()
+                if self.basis is not None:
+                    from lookahead import sk_error
+                    self.swe[c - self.h] = sk_error(self.z[c - self.h], tgt.to(self.z[c - self.h].device),
+                                                    self.basis).cpu().numpy()
         if c >= self.h:
             self.z[c - self.h] = None
         return z_hat
@@ -73,6 +85,8 @@ class Logger:
             return
         d = {"err": np.stack(self.err), "znorm": np.stack(self.znorm),
              "step": np.arange(len(self.err)) * self.n}
+        if self.basis is not None:
+            d["swe"] = np.stack(self.swe)
         if isinstance(ret, dict):
             for k in ("done", "success"):
                 v = ret.get(k)
