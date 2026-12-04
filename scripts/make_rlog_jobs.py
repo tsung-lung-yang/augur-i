@@ -32,7 +32,17 @@ def job(name, ck, spec, extra, out, basis=None):
                    f"python scripts/eval_plan.py --policy {ck} --phase pilot {extra} --out {out}"}
 
 
-if sys.argv[1] == "pg":  # LOG-055: the progress basis, then a second smoke test that includes "pg"
+if sys.argv[1] == "pgtest":  # LOG-056: small selection test with the progress ruler, if the check-up finds it promising
+    mk = f"{R}/pgtest.done"
+    jobs = [{"name": "rlog_pgtest", "conda": "augur-plus", "done": mk, "after": ["rlog_report"],
+             "env": {**EVAL_ENV, "AUGUR_LOOKAHEAD": "sk:4", "AUGUR_LA_BASIS": PG},
+             "cmd": f'python scripts/la_guard.py --until "2026-12-05 12:00" --marker {mk} '
+                    f'--skip-if {R}/report.txt "  pg:" "not promising" -- '
+                    f"python scripts/eval_plan.py --policy {CK_T3} --phase pilot --every 10 --offset 2 --batch 11 "
+                    f"--out {R}/pgtest/plus"},
+            {"name": "rlog_pgtest_report", "conda": "augur", "done": f"{R}/pgtest_report.txt", "after": ["rlog_pgtest"],
+             "cmd": f"python scripts/pgtest_report.py > {R}/pgtest_report.txt"}]
+elif sys.argv[1] == "pg":  # LOG-055: the progress basis, then a second smoke test that includes "pg"
     jobs = [{"name": "pg_basis_t3tt_s0", "conda": "augur", "done": "runs/pg/t3_tt_s0/done",
              "cmd": f"python scripts/pg_basis.py --ckpt {CK_T3} --out runs/pg/t3_tt_s0"},
             job("rlog_smoke_pg", CK_T3, "rlog:2", "--every 10 --offset 2 --batch 11 --suites libero_spatial --limit 2",
