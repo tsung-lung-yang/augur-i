@@ -13,6 +13,7 @@ Registered (LOG-054, exploratory, 44 fresh episodes per model, every 10th dev ro
   (RC-a) AUC(fs, T2-TT) > AUC(fs, T3-TT)
   (RC-b) AUC(sk, T3-TT) > AUC(fs, T3-TT)
   (RC-c) the random-subspace control rk lies within [0.40, 0.60] for both models
+  (RC-d) LOG-055: AUC(pg, T3-TT) > AUC(fs, T3-TT) (the progress-coding subspace as a ruler)
 Reading (fixed): a ruler is "promising" if AUC >= 0.60 and AUC - AUC(rk) >= 0.05 on the same model.
 Usage: python scripts/rlog_report.py
 """
@@ -102,6 +103,8 @@ if t3 and t2:
     print(f"(RC-a) AUC(fs, T2-TT) {t2['fs']:.3f} > AUC(fs, T3-TT) {t3['fs']:.3f}: {'holds' if t2['fs'] > t3['fs'] else 'not'}")
 if t3 and "sk" in t3:
     print(f"(RC-b) AUC(sk, T3-TT) {t3['sk']:.3f} > AUC(fs, T3-TT) {t3['fs']:.3f}: {'holds' if t3['sk'] > t3['fs'] else 'not'}")
+if t3 and "pg" in t3:
+    print(f"(RC-d) AUC(pg, T3-TT) {t3['pg']:.3f} > AUC(fs, T3-TT) {t3['fs']:.3f}: {'holds' if t3['pg'] > t3['fs'] else 'not'}")
 if t3 and t2:
     ok = all(0.40 <= m["rk"] <= 0.60 for m in (t3, t2))
     print(f"(RC-c) random control within [0.40, 0.60] for both: {'holds' if ok else 'not'} "

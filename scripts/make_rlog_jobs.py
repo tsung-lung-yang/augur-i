@@ -16,6 +16,7 @@ EVAL_ENV = {"HF_HUB_OFFLINE": "1", "MUJOCO_GL": "egl", "GALLIUM_DRIVER": "d3d12"
 CK_T3 = "runs/train/pilot/t3_tt_s0/checkpoints/030000/pretrained_model"
 CK_T2 = "runs/train/stage1/t2_tt_s0/checkpoints/030000/pretrained_model"
 BASIS = "runs/pathb/t3_tt_s0/basis.npy"
+PG = "runs/pg/t3_tt_s0/basis.npy"  # LOG-055
 R = "runs/eval/rlog"
 UNTIL = "2026-12-05 07:00"
 
@@ -25,12 +26,18 @@ def job(name, ck, spec, extra, out, basis=None):
     env = {**EVAL_ENV, "AUGUR_LOOKAHEAD": spec}
     if basis:
         env["AUGUR_LA_BASIS"] = basis
+        env["AUGUR_LA_PG_BASIS"] = PG  # used only if the file exists (pg_basis_t3tt_s0, LOG-055)
     return {"name": name, "conda": "augur-plus", "done": mk, "env": env,
             "cmd": f'python scripts/la_guard.py --until "{UNTIL}" --marker {mk} -- '
                    f"python scripts/eval_plan.py --policy {ck} --phase pilot {extra} --out {out}"}
 
 
-if sys.argv[1] == "smoke":
+if sys.argv[1] == "pg":  # LOG-055: the progress basis, then a second smoke test that includes "pg"
+    jobs = [{"name": "pg_basis_t3tt_s0", "conda": "augur", "done": "runs/pg/t3_tt_s0/done",
+             "cmd": f"python scripts/pg_basis.py --ckpt {CK_T3} --out runs/pg/t3_tt_s0"},
+            job("rlog_smoke_pg", CK_T3, "rlog:2", "--every 10 --offset 2 --batch 11 --suites libero_spatial --limit 2",
+                f"{R}/smoke_pg/plus", BASIS)]
+elif sys.argv[1] == "smoke":
     jobs = [job("rlog_smoke", CK_T3, "rlog:2", "--every 10 --offset 2 --batch 11 --suites libero_spatial --limit 2",
                 f"{R}/smoke/plus", BASIS)]
 else:

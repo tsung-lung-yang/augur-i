@@ -23,7 +23,8 @@ At every new action chunk (every n_action_steps env steps), for a TT foresight p
      N = 1: the single candidate is executed (the plain policy, with the generator's noise).
      mode rlog (ruler check-up, LOG-054): as fs, every candidate's 1 s outcome is scored by every
      ruler at once: "fs" (registered foresight error), "sk" (S_k error, if AUGUR_LA_BASIS is a file),
-     "rk" (a random orthonormal 10 x D basis, the control). The EXECUTED candidate is drawn uniformly
+     "rk" (a random orthonormal 10 x D basis, the control); and, if AUGUR_LA_PG_BASIS is a file,
+     "pg" (LOG-055: the same error inside the progress-coding subspace of pg_basis.py). The EXECUTED candidate is drawn uniformly
      at random from a second dedicated generator (seed 20261206 + 101), so the episode is a plain
      policy run; for each call the scores (B, N, R), the 1 s success flags (B, N) and the pick (B,)
      are written to AUGUR_LA_LOGDIR/c<chunk>.npz (set by eval_plan.py per suite).
@@ -143,8 +144,13 @@ class Lookahead:
         self.rulers, self.rlog, self.rk = [], [], None
         if mode == "rlog":
             self.rulers = ["fs"] + (["sk"] if os.path.isfile(os.environ.get("AUGUR_LA_BASIS", "")) else []) + ["rk"]
+            dev0 = next(policy.parameters()).device
             if "sk" in self.rulers:
-                self.basis = torch.from_numpy(np.load(os.environ["AUGUR_LA_BASIS"])).float().to(next(policy.parameters()).device)
+                self.basis = torch.from_numpy(np.load(os.environ["AUGUR_LA_BASIS"])).float().to(dev0)
+            self.pg = None
+            if os.path.isfile(os.environ.get("AUGUR_LA_PG_BASIS", "")):
+                self.rulers.append("pg")
+                self.pg = torch.from_numpy(np.load(os.environ["AUGUR_LA_PG_BASIS"])).float().to(dev0)
         if mode == "sk" and n > 1:
             dev = next(policy.parameters()).device
             spec = os.environ["AUGUR_LA_BASIS"]
@@ -251,6 +257,8 @@ class Lookahead:
                         s = self.AF.foresight_error(z, tgt).float().cpu()
                     elif name == "sk":
                         s = sk_error(z, tgt, self.basis).cpu()
+                    elif name == "pg":
+                        s = sk_error(z, tgt, self.pg).cpu()
                     else:
                         if self.rk is None:
                             g = torch.Generator().manual_seed(SEED + 202)
