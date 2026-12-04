@@ -21,6 +21,12 @@ At every new action chunk (every n_action_steps env steps), for a TT foresight p
      the basis.npy of s4_projection.py --save_basis) is the score. Success still scores -1.
      AUGUR_LA_BASIS=random:<k> draws a random orthonormal k x D basis (smoke tests only).
      N = 1: the single candidate is executed (the plain policy, with the generator's noise).
+     mode rlog (ruler check-up, LOG-054): as fs, every candidate's 1 s outcome is scored by every
+     ruler at once: "fs" (registered foresight error), "sk" (S_k error, if AUGUR_LA_BASIS is a file),
+     "rk" (a random orthonormal 10 x D basis, the control). The EXECUTED candidate is drawn uniformly
+     at random from a second dedicated generator (seed 20261206 + 101), so the episode is a plain
+     policy run; for each call the scores (B, N, R), the 1 s success flags (B, N) and the pick (B,)
+     are written to AUGUR_LA_LOGDIR/c<chunk>.npz (set by eval_plan.py per suite).
   3. The chosen chunk enters the action queue as usual (its first n_action_steps are executed).
 The executed course of an episode is the real one: lookahead steps use the raw LIBERO env
 (no LeRobot step, no auto-reset) and every sub-env is restored before the real step.
@@ -132,8 +138,13 @@ class Lookahead:
         import fs_targets
 
         self.E, self.AF, self.policy, self.mode, self.n = E, AF, policy, mode, n
-        self.T = fs_targets.Targets(policy, ckpt_dir) if mode in ("fs", "sk") and n > 1 else None
+        self.T = fs_targets.Targets(policy, ckpt_dir) if mode in ("fs", "sk", "rlog") and n > 1 else None
         self.basis = None
+        self.rulers, self.rlog, self.rk = [], [], None
+        if mode == "rlog":
+            self.rulers = ["fs"] + (["sk"] if os.path.isfile(os.environ.get("AUGUR_LA_BASIS", "")) else []) + ["rk"]
+            if "sk" in self.rulers:
+                self.basis = torch.from_numpy(np.load(os.environ["AUGUR_LA_BASIS"])).float().to(next(policy.parameters()).device)
         if mode == "sk" and n > 1:
             dev = next(policy.parameters()).device
             spec = os.environ["AUGUR_LA_BASIS"]
@@ -160,7 +171,19 @@ class Lookahead:
             assert self.pre is not None and self.post is not None, "rollout called without processors"
             dev = next(policy.parameters()).device
             self.gen = torch.Generator(device=dev).manual_seed(SEED)
-            return orig(*a, **k)
+            self.pgen = torch.Generator().manual_seed(SEED + 101)
+            self.rlog = []
+            out = orig(*a, **k)
+            if self.mode == "rlog" and self.rlog and os.environ.get("AUGUR_LA_LOGDIR"):
+                import __main__
+
+                c = getattr(__main__, "ENV_CHUNK", {}).get(id(self.env), -1)
+                d = os.environ["AUGUR_LA_LOGDIR"]
+                os.makedirs(d, exist_ok=True)
+                np.savez(f"{d}/c{c:04d}.npz", rulers=np.array(self.rulers),
+                         score=np.stack([x[0] for x in self.rlog]), succ=np.stack([x[1] for x in self.rlog]),
+                         pick=np.stack([x[2] for x in self.rlog]))
+            return out
 
         E.rollout = rollout
 
@@ -211,6 +234,33 @@ class Lookahead:
         self.stats["calls"] += 1
         if self.mode == "med":
             pick = medoid(C)
+        elif self.mode == "rlog":
+            assert z is not None, "no imagined future captured: is this a TT foresight policy?"
+            env = self.env
+            env.call("la_save")
+            R = len(self.rulers)
+            score = torch.zeros((b, self.n, R))
+            succ_all = torch.zeros((b, self.n), dtype=torch.bool)
+            for k in range(self.n):
+                acts = np.stack([self._env_action(C[k, :, t]) for t in range(H_LA)], axis=1)
+                res = env.call("la_rollout", acts)
+                env.call("la_restore")
+                tgt = self._targets(_stack([r[0] for r in res])).to(z.device)
+                for j, name in enumerate(self.rulers):
+                    if name == "fs":
+                        s = self.AF.foresight_error(z, tgt).float().cpu()
+                    elif name == "sk":
+                        s = sk_error(z, tgt, self.basis).cpu()
+                    else:
+                        if self.rk is None:
+                            g = torch.Generator().manual_seed(SEED + 202)
+                            q = torch.linalg.qr(torch.randn(z[0].numel(), 10, generator=g))[0]
+                            self.rk = q.T.contiguous().to(z.device)
+                        s = sk_error(z, tgt, self.rk).cpu()
+                    score[:, k, j] = s
+                succ_all[:, k] = torch.tensor([r[1] for r in res])
+            pick = torch.randint(0, self.n, (b,), generator=self.pgen)
+            self.rlog.append((score.numpy(), succ_all.numpy(), pick.numpy()))
         else:
             assert z is not None, "no imagined future captured: is this a TT foresight policy?"
             env = self.env
@@ -249,7 +299,7 @@ def install(E, policy, ckpt_dir):
     spec = os.environ["AUGUR_LOOKAHEAD"]
     mode, n = spec.split(":")
     n = int(n)
-    assert mode in ("fs", "med", "sk") and n >= 1, f"AUGUR_LOOKAHEAD={spec}: use fs:<N>, med:<N> or sk:<N>"
+    assert mode in ("fs", "med", "sk", "rlog") and n >= 1, f"AUGUR_LOOKAHEAD={spec}: use fs:<N>, med:<N>, sk:<N> or rlog:<N>"
     if getattr(policy.model, "augur", None) is None or policy.model.augur.mode != "tt":
         assert mode == "med" or n == 1, "fs/sk lookahead needs a TT foresight policy"
     la = Lookahead(E, policy, ckpt_dir, mode, n)
