@@ -32,6 +32,7 @@ p.add_argument("--item")
 p.add_argument("--train_only", action="store_true")
 p.add_argument("--smoke", action="store_true")
 p.add_argument("--report", action="store_true")
+p.add_argument("--smoke_prog", action="store_true", help="LOG-061: only the prog:2 lookahead on the smoke checkpoint")
 p.add_argument("--S", type=int, default=30000)
 p.add_argument("--cache", default="~/augur/data/foresight_cache")
 args = p.parse_args()
@@ -131,22 +132,29 @@ def smoke():
         if ok:
             j = Path(ckpt(o, 10)) / "augur_train.json"
             info = json.load(open(j)) if j.exists() else {}
+            info = info.get("remedy") or info  # LOG-061: the batch-3 switches are recorded under "remedy"
         lines.append(f"{name}: {'ok' if ok else f'FAILED rc={rc} (see {o}.log)'}"
                      + (f"; augur_train.json actinv={info.get('actinv')} twopath={info.get('twopath')} "
                         f"invar_detach={info.get('invar_detach')} prog={info.get('prog')} zpert={info.get('zpert_size')}" if ok else ""))
         print(lines[-1], flush=True)
+    lines.append(smoke_prog())
+    print(lines[-1], flush=True)
+    (out / "report.txt").write_text("\n".join(lines) + "\n")
+
+
+def smoke_prog():
     pc = ckpt("runs/b3/smoke/b_prog_t3tt_s0", 10)
+    o = "runs/b3/smoke/prog_eval"
+    if os.path.exists(o):
+        os.rename(o, o + time.strftime(".old_%m%d_%H%M%S"))
     if os.path.exists(f"{pc}/model.safetensors"):
         env = "HF_HUB_OFFLINE=1 MUJOCO_GL=egl GALLIUM_DRIVER=d3d12 AUGUR_LOOKAHEAD=prog:2"
         rc = run(conda("augur-plus", f"{env} python scripts/eval_plan.py --policy {pc} --phase pilot --every 10 --offset 2 "
                                      f"--batch 11 --suites libero_spatial --limit 2 --out runs/b3/smoke/prog_eval/plus "
                                      f"> runs/b3/smoke/prog_eval.log 2>&1"), check=False)
         ok = rc == 0 and os.path.exists("runs/b3/smoke/prog_eval/plus/results.csv")
-        lines.append(f"prog:2 lookahead: {'ok' if ok else f'FAILED rc={rc} (see runs/b3/smoke/prog_eval.log)'}")
-    else:
-        lines.append("prog:2 lookahead: not run (no smoke checkpoint)")
-    print(lines[-1], flush=True)
-    (out / "report.txt").write_text("\n".join(lines) + "\n")
+        return f"prog:2 lookahead: {'ok' if ok else f'FAILED rc={rc} (see runs/b3/smoke/prog_eval.log)'}"
+    return "prog:2 lookahead: not run (no smoke checkpoint)"
 
 
 # ------------------------------------------------------------------ report (CPU)
@@ -224,7 +232,11 @@ def report():
               f"rule mean >= +3 and each >= +1 -> {'holds' if np.mean(g) >= 3 and min(g) >= 1 else 'not shown'}")
 
 
-if args.smoke:
+if args.smoke_prog:
+    r = smoke_prog()
+    print(r, flush=True)
+    Path("runs/b3/smoke/prog_report.txt").write_text(r + "\n")
+elif args.smoke:
     smoke()
 elif args.report:
     report()

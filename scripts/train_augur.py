@@ -224,7 +224,7 @@ def _save_merged(self, save_directory, state_dict=None):
     type(self)._save_pretrained(self, save_directory, state_dict=sd)
     info = {"aug": AUG_NAME, "aug_params": AUG, "lora_r": LORA_R, "lora_alpha": LORA_ALPHA,
             "lora_targets": LORA_TARGETS, "lora_merged": True, "target": "none",
-            "gated": GATED, "unc": UNC_W > 0, "remedy": remedy_info()}
+            "gated": GATED, "unc": UNC_W > 0, "prog": PROG_W > 0, "remedy": remedy_info()}
     if "fs" in _FS:
         import augur_foresight as AF
 

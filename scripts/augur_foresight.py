@@ -483,7 +483,9 @@ def load_for_eval(policy, path):
     if info.get("target", "none") in (None, "none"):
         return None
     fs = install(policy, info["target"], info["mode"], int(info.get("k", 4)), gated=bool(info.get("gated", False)),
-                 unc=bool(info.get("unc", False)), prog=bool(info.get("prog", False)))
+                 unc=bool(info.get("unc", False)),
+                 # LOG-061: batch-3 checkpoints keep the switch under "remedy" (top level from LOG-061 on)
+                 prog=bool(info.get("prog", (info.get("remedy") or {}).get("prog", False))))
     fs.load_state_dict(load_file(str(p / "augur.safetensors")), strict=True)
     fs.eval()
     return fs
