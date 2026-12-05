@@ -28,6 +28,9 @@ At every new action chunk (every n_action_steps env steps), for a TT foresight p
      at random from a second dedicated generator (seed 20261206 + 101), so the episode is a plain
      policy run; for each call the scores (B, N, R), the 1 s success flags (B, N) and the pick (B,)
      are written to AUGUR_LA_LOGDIR/c<chunk>.npz (set by eval_plan.py per suite).
+     mode prog (LOG-059, direction B): as fs, but each candidate's 1 s outcome target is read by the policy's own
+     progress head (a TT model trained with AUGUR_PROG); the candidate with the LARGEST predicted episode
+     phase is executed (score = -progress). A candidate whose lookahead reaches success scores -2 (best).
   3. The chosen chunk enters the action queue as usual (its first n_action_steps are executed).
 The executed course of an episode is the real one: lookahead steps use the raw LIBERO env
 (no LeRobot step, no auto-reset) and every sub-env is restored before the real step.
@@ -139,7 +142,10 @@ class Lookahead:
         import fs_targets
 
         self.E, self.AF, self.policy, self.mode, self.n = E, AF, policy, mode, n
-        self.T = fs_targets.Targets(policy, ckpt_dir) if mode in ("fs", "sk", "rlog") and n > 1 else None
+        self.T = fs_targets.Targets(policy, ckpt_dir) if mode in ("fs", "sk", "rlog", "prog") and n > 1 else None
+        if mode == "prog" and n > 1:
+            assert getattr(policy.model.augur, "prog", False), "prog lookahead needs a model trained with AUGUR_PROG"
+
         self.basis = None
         self.rulers, self.rlog, self.rk = [], [], None
         if mode == "rlog":
@@ -279,7 +285,9 @@ class Lookahead:
                 res = env.call("la_rollout", acts)
                 env.call("la_restore")
                 tgt = self._targets(_stack([r[0] for r in res]))
-                if self.mode == "sk":
+                if self.mode == "prog":
+                    s = -policy_progress(self.policy, tgt.to(z.device))
+                elif self.mode == "sk":
                     if isinstance(self.basis, int):
                         g = torch.Generator().manual_seed(SEED)
                         q = torch.linalg.qr(torch.randn(z[0].numel(), self.basis, generator=g))[0]
@@ -288,11 +296,17 @@ class Lookahead:
                 else:
                     s = self.AF.foresight_error(z, tgt.to(z.device)).float().cpu()
                 succ = torch.tensor([r[1] for r in res])
-                s[succ] = -1.0
+                s[succ] = -2.0 if self.mode == "prog" else -1.0
                 self.stats["succ_pick"] += int(succ.sum())
                 score[:, k] = s
             pick = score.argmin(1)
         return C[pick.to(C.device), torch.arange(b, device=C.device)]
+
+
+@torch.no_grad()
+def policy_progress(policy, tgt):
+    """Direction B (LOG-059): predicted episode phase of each outcome target, (B,) on the CPU."""
+    return policy.model.augur.progress(tgt).float().cpu()
 
 
 def sk_error(z, tgt, basis):
@@ -307,7 +321,8 @@ def install(E, policy, ckpt_dir):
     spec = os.environ["AUGUR_LOOKAHEAD"]
     mode, n = spec.split(":")
     n = int(n)
-    assert mode in ("fs", "med", "sk", "rlog") and n >= 1, f"AUGUR_LOOKAHEAD={spec}: use fs:<N>, med:<N>, sk:<N> or rlog:<N>"
+    assert mode in ("fs", "med", "sk", "rlog", "prog") and n >= 1, \
+        f"AUGUR_LOOKAHEAD={spec}: use fs:<N>, med:<N>, sk:<N>, rlog:<N> or prog:<N>"
     if getattr(policy.model, "augur", None) is None or policy.model.augur.mode != "tt":
         assert mode == "med" or n == 1, "fs/sk lookahead needs a TT foresight policy"
     la = Lookahead(E, policy, ckpt_dir, mode, n)

@@ -65,6 +65,11 @@ def run_dir(cond, seed):  # same mapping as make_pilot2_queue.py
 
 MODELS = [(c, s) for c in CONDS for s in (0, 1, 2)]
 EXTRA = ["m_invar_t3tr_s0", "m_invarrc_t3tr_s0", "t0c_s0"]  # LOG-039 (E1-k); dev-only models
+# LOG-059 (batch 3, mechanism checks): AUGUR_E1_ONLY=a,b,... restricts --run to these models (use with a new --out);
+# AUGUR_E1_VIEWFEAT=1 also stores the prefix features of every view (feat_<view>) for the representation probe.
+EXTRA2 = ["m_invar_t3tr_s1"]
+ONLY = [x for x in os.environ.get("AUGUR_E1_ONLY", "").split(",") if x]
+VIEWFEAT = os.environ.get("AUGUR_E1_VIEWFEAT", "0") == "1"
 
 
 def run():
@@ -96,6 +101,8 @@ def run():
             vb.append(d)
         views[v] = vb
     todo = [(f"{c}_s{s}", run_dir(c, s)) for c, s in MODELS] + [(n, f"runs/train/pilot2/{n}") for n in EXTRA]
+    if ONLY:
+        todo = [t for t in todo + [(n, f"runs/train/pilot2/{n}") for n in EXTRA2] if t[0] in ONLY]
     for name, rd in todo:
         f = OUT / f"{name}.npz"
         ck = f"{rd}/checkpoints/{args.S:06d}/pretrained_model"
@@ -106,6 +113,7 @@ def run():
             continue
         pol, fs, pre = O.load(ck, ds)
         feats, fsens, asens = [], {v: [] for v in VIEWS}, {v: [] for v in VIEWS}
+        vfeat = {v: [] for v in VIEWS}
         for bi, raw in enumerate(raws):
             rb = rows[bi * args.batch: bi * args.batch + len(raw["task"])]
             noise = O.fixed_noise(pol, rb)
@@ -117,12 +125,15 @@ def run():
                 vv = views[v][bi]
                 yv = O.make_batch(pre, {**raw, O.CAM: vv[O.CAM], O.CAM2: vv[O.CAM2]})
                 hv = O.prefix_features(pol, yv)
+                if VIEWFEAT:
+                    vfeat[v].append(hv.cpu().numpy())
                 av = O.actions(pol, yv, noise)
                 fsens[v].append((1 - torch.nn.functional.cosine_similarity(h0, hv, dim=-1)).cpu().numpy())
                 asens[v].append(((a0 - av) ** 2).mean((1, 2)).cpu().numpy())
         np.savez(f, feat=np.concatenate(feats).astype(np.float32),
                  **{f"fsens_{v}": np.concatenate(fsens[v]) for v in VIEWS},
-                 **{f"asens_{v}": np.concatenate(asens[v]) for v in VIEWS})
+                 **{f"asens_{v}": np.concatenate(asens[v]) for v in VIEWS},
+                 **({f"feat_{v}": np.concatenate(vfeat[v]).astype(np.float32) for v in VIEWS} if VIEWFEAT else {}))
         print(f"{name}: fsens {np.mean([np.concatenate(fsens[v]).mean() for v in VIEWS]):.4f} "
               f"asens {np.mean([np.concatenate(asens[v]).mean() for v in VIEWS]):.4f}", flush=True)
         del pol, fs

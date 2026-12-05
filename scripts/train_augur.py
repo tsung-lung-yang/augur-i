@@ -60,6 +60,21 @@ Remedy switches (LOG-008, C-line round 1; all off by default, so registered cond
                      convolution, Xu et al. 2021: a random k x k colour filter, k in {1,3,5,7},
                      min-max rescaled and mixed with the image by a random weight; changes
                      textures as well as colours, aimed at the background-texture axis)
+Batch-3 switches (LOG-059; all off by default, so every earlier condition is unchanged):
+  AUGUR_ACTINV       C line, action-space invariance (with AUGUR_INVAR): adds lambda * w * MSE between the flow
+                     velocity predicted from view 2 and the stop-grad velocity of the training view, with the
+                     same noisy actions, time and keep mask, over the real action dimensions; one extra full
+                     pass on view 2 also gives z_hat(view 2) for AUGUR_INVAR (no second prefix pass)
+  AUGUR_TWOPATH      D line (TT only), both paths guarded inside a subspace: lambda * w * (
+                     ||P (z_hat(view 2) - sg z_hat)||^2 / k  +  MSE(v(view 2 | sg z_hat), sg v) ), i.e. the
+                     imagination may not move inside span(P) and, with the clean imagination held fixed,
+                     the actions may not move with the image (the direct path of L1)
+  AUGUR_TWOPATH_BASIS  k x D orthonormal rows (.npy): S_k, or "random:<k>:<seed>" for the equal-size control
+  AUGUR_INVAR_DETACH 1 = the invariance term (AUGUR_INVAR) does not update the backbone LoRA (mechanism check)
+  AUGUR_PROG         direction B (TT only): progress-aware foresight, weight w x lambda on
+                     MSE(h(z*_future), phase_future) + MSE(h(z_hat), phase_future), h = a small progress head;
+                     phase = frame / (episode length - 1) of the 1 s future frame
+  AUGUR_ZPERT_BASIS / AUGUR_ZPERT_SIZE  path B training: see augur_foresight.py
 All other arguments are lerobot-train arguments, e.g.
   python scripts/train_augur.py --policy.type=smolvla --policy.load_vlm_weights=true \
     --policy.push_to_hub=false --policy.use_amp=true --dataset.repo_id=lerobot/libero \
@@ -113,6 +128,12 @@ INVAR_VIEW = os.environ.get("AUGUR_INVAR_VIEW", "jitter")
 GATED = os.environ.get("AUGUR_GATE", "0") == "1"
 HORIZON = int(os.environ.get("AUGUR_HORIZON", "10"))
 T0C_W = float(os.environ.get("AUGUR_T0C", "0"))
+ACTINV_W = float(os.environ.get("AUGUR_ACTINV", "0"))
+TWOPATH_W = float(os.environ.get("AUGUR_TWOPATH", "0"))
+TWOPATH_BASIS = os.environ.get("AUGUR_TWOPATH_BASIS", "")
+INVAR_DETACH = os.environ.get("AUGUR_INVAR_DETACH", "0") == "1"
+PROG_W = float(os.environ.get("AUGUR_PROG", "0"))
+ZPERT_ON = bool(os.environ.get("AUGUR_ZPERT_BASIS", "")) and float(os.environ.get("AUGUR_ZPERT_SIZE", "0")) > 0
 # Candidates for after the round-1 diagnoses (NOT registered; each needs LOG-011 or later before it runs):
 #   AUGUR_PCGRAD=1        C1: per-tensor PCGrad on LoRA -- where the foresight gradient of a LoRA tensor
 #                         conflicts with its action gradient (negative dot product), the conflicting
@@ -142,6 +163,13 @@ assert not (T0C_W > 0 and FS_TARGET != "none"), "AUGUR_T0C is the no-foresight c
 assert INVAR_VIEW in ("jitter", "randconv")
 assert FS_TARGET in ("none", "t2", "t3", "t5") and FS_MODE in ("tr", "tt")
 assert not (FS_TARGET == "none" and (FS_DETACH or INVAR_W > 0)), "detach / invariance need a foresight target"
+assert not (ACTINV_W > 0 and INVAR_W <= 0), "AUGUR_ACTINV is added to m_invar (needs AUGUR_INVAR)"
+assert not (TWOPATH_W > 0 and (FS_MODE != "tt" or not TWOPATH_BASIS)), "AUGUR_TWOPATH needs TT mode and a basis"
+assert not (TWOPATH_W > 0 and (INVAR_W > 0 or GATED)), "AUGUR_TWOPATH is its own D-line method"
+assert not (INVAR_DETACH and (INVAR_W <= 0 or FS_DETACH or PCGRAD or ACTINV_W > 0)), "AUGUR_INVAR_DETACH: m_invar only"
+assert not (PROG_W > 0 and FS_MODE != "tt"), "AUGUR_PROG needs TT mode (its scorer reads the imagination)"
+assert not (ZPERT_ON and FS_MODE != "tt"), "AUGUR_ZPERT needs TT mode"
+assert not ((ACTINV_W > 0 or TWOPATH_W > 0) and MIX_P > 0), "batch-3 view-2 losses exclude O2"
 _FS = {}  # runtime state of the foresight module: fs, reader arrays
 
 
@@ -270,7 +298,7 @@ def setup_foresight(policy):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import augur_foresight as AF
 
-    fs = AF.install(policy, FS_TARGET, FS_MODE, k=FS_K, gated=GATED, unc=UNC_W > 0)
+    fs = AF.install(policy, FS_TARGET, FS_MODE, k=FS_K, gated=GATED, unc=UNC_W > 0, prog=PROG_W > 0)
     dev = next(policy.parameters()).device
     if FS_TARGET == "t5":
         st = json.load(open(os.path.join(FS_CACHE, "flow_stats.json")))["libero"]
@@ -286,7 +314,8 @@ def setup_foresight(policy):
             for n, t in ck["lora"].items():
                 named[n].copy_(t)
         res = fs.load_state_dict(ck["augur"], strict=False)
-        allowed = {"cond_proj.weight", "cond_proj.bias", "cond_pos", "gate", "unc_head.weight", "unc_head.bias", "unc_theta"}
+        allowed = {"cond_proj.weight", "cond_proj.bias", "cond_pos", "gate", "unc_head.weight", "unc_head.bias", "unc_theta",
+                   "prog_head.0.weight", "prog_head.0.bias", "prog_head.2.weight", "prog_head.2.bias"}
         assert set(res.missing_keys) <= allowed and not res.unexpected_keys, res
         fs.ema = {n: t.to(dev) for n, t in ck["ema"].items()} if ck["ema"] else {}
         assert ck["args"]["target"] == FS_TARGET and ck["args"]["k"] == FS_K, "pretraining target/K mismatch"
@@ -299,6 +328,10 @@ def setup_foresight(policy):
     assert (rd["fut"] >= 0).all(), "LIBERO foresight cache incomplete"
     arr_name = {"t2": "libero_dino.npy", "t3": "libero_emb.npy", "t5": "libero_flow.npy"}[FS_TARGET]
     rd["arr"] = np.load(os.path.join(FS_CACHE, arr_name), mmap_mode="r")
+    if PROG_W > 0:
+        rd["phase"] = phase_of_rows(len(rd["valid"]))
+    if TWOPATH_W > 0:
+        _FS["P"] = load_basis(TWOPATH_BASIS, fs.k * fs.d, dev)
     _FS.update(fs=fs, AF=AF, reader=rd, dev=dev)
     orig_forward = policy.forward
 
@@ -325,10 +358,28 @@ def setup_foresight(policy):
             fe = AF.foresight_error(z_hat, tgt)
             d["foresight_loss"] = float(fl)
             d["foresight_err"] = float(fe[valid].mean()) if bool(valid.any()) else float("nan")
-        if INVAR_W > 0:
+        if INVAR_W > 0 and ACTINV_W > 0:  # LOG-059 C line: one extra full pass on view 2
+            inv, act = view2_losses(self, batch, z_hat)
+            aux = aux + FS_LAMBDA * INVAR_W * inv + FS_LAMBDA * ACTINV_W * act
+            d["invar_loss"] = float(inv.detach())
+            d["actinv_loss"] = float(act.detach())
+        elif INVAR_W > 0:
             inv = invariance_loss(self, batch, z_hat)
             aux = aux + FS_LAMBDA * INVAR_W * inv
             d["invar_loss"] = float(inv.detach())
+            if INVAR_DETACH and torch.is_grad_enabled():  # LOG-059: the invariance term does not reach LoRA
+                ps = _FS["lora_list"]
+                gs = torch.autograd.grad(FS_LAMBDA * INVAR_W * inv, ps, retain_graph=True, allow_unused=True)
+                _FS["sub"] = {id(p): g.detach() for p, g in zip(ps, gs) if g is not None}
+        if TWOPATH_W > 0:  # LOG-059 D line: both paths inside the subspace
+            lz, la = view2_losses(self, batch, z_hat, twopath=True)
+            aux = aux + FS_LAMBDA * TWOPATH_W * (lz + la)
+            d["twopath_z"] = float(lz.detach())
+            d["twopath_a"] = float(la.detach())
+        if PROG_W > 0:  # LOG-059 direction B
+            lp = progress_loss(fs, batch["augur_index"], tgt, z_hat, valid)
+            aux = aux + FS_LAMBDA * PROG_W * lp
+            d["prog_loss"] = float(lp.detach())
         if LANG_W > 0:
             lc = lang_contrast_loss(self, batch, tgt, valid, z_hat)
             aux = aux + FS_LAMBDA * LANG_W * lc
@@ -354,7 +405,7 @@ def setup_foresight(policy):
         return loss + aux, d
 
     policy.forward = types.MethodType(forward_with_foresight, policy)
-    if FS_DETACH or PCGRAD:
+    if FS_DETACH or PCGRAD or INVAR_DETACH:
         _FS["lora_list"] = [p for n, p in policy.named_parameters() if ".lora_" in n and p.requires_grad]
         _FS["sub"] = {}
         _FS["pc_n"], _FS["pc_conf"] = 0, 0
@@ -365,7 +416,7 @@ def setup_foresight(policy):
                 if g is None:
                     return grad
                 g = g.to(grad.dtype)
-                if FS_DETACH:
+                if FS_DETACH or INVAR_DETACH:
                     return grad - g
                 # PCGrad per tensor: foresight part g, action part a = grad - g
                 a = grad - g
@@ -379,7 +430,8 @@ def setup_foresight(policy):
 
         for p in _FS["lora_list"]:
             p.register_hook(_make_hook(p))
-        msg += "; remedy: foresight does not update LoRA" if FS_DETACH else "; candidate: per-tensor PCGrad on LoRA"
+        msg += ("; remedy: foresight does not update LoRA" if FS_DETACH else
+                "; LOG-059: the invariance term does not update LoRA" if INVAR_DETACH else "; candidate: per-tensor PCGrad on LoRA")
     if LANG_W > 0:
         msg += f"; candidate: language-contrastive foresight w={LANG_W} margin={LANG_MARGIN}"
     if UNC_W > 0:
@@ -388,6 +440,14 @@ def setup_foresight(policy):
         msg += f"; O2: conditioned on the true future with p={MIX_P} in training"
     if INVAR_W > 0:
         msg += f"; remedy: appearance invariance w={INVAR_W} on {INVAR_FRAC:.0%} of the batch, view {INVAR_VIEW}"
+    if ACTINV_W > 0:
+        msg += f"; LOG-059 C line: action-space invariance w={ACTINV_W}"
+    if TWOPATH_W > 0:
+        msg += f"; LOG-059 D line: two paths w={TWOPATH_W}, basis {TWOPATH_BASIS} (k={_FS['P'].shape[0]})"
+    if PROG_W > 0:
+        msg += f"; LOG-059 direction B: progress-aware foresight w={PROG_W}"
+    if ZPERT_ON:
+        msg += f"; LOG-059 path B: conditioning shift {os.environ['AUGUR_ZPERT_SIZE']} inside {os.environ['AUGUR_ZPERT_BASIS']}"
     return fs, msg
 
 
@@ -443,6 +503,101 @@ def invariance_loss(policy, batch, z_ref):
     return ((z2 - z_ref[:n].detach().to(z2.dtype)) ** 2).mean()
 
 
+def _view2_batch(batch, n):
+    """The first n samples, images replaced by view 2 (AUGUR_INVAR_VIEW), everything else unchanged."""
+    b = batch["observation.state"].shape[0]
+    b2 = {k: (v[:n] if torch.is_tensor(v) and v.ndim > 0 and v.shape[0] == b else v) for k, v in batch.items()}
+    for k in list(b2.keys()):
+        v = b2[k]
+        if k.startswith("observation.images.") and not k.endswith("_padding_mask") and torch.is_tensor(v) and v.ndim in (4, 5):
+            shape = v.shape
+            x = v.reshape(-1, *shape[-3:]).float()
+            x = _randconv(x) if INVAR_VIEW == "randconv" else _jitter(x, INVAR_JITTER)
+            b2[k] = x.reshape(shape).to(v.dtype)
+    return b2
+
+
+def _action_dim(policy):
+    try:
+        return int(policy.config.output_features["action"].shape[0])
+    except Exception:  # noqa: BLE001
+        return 7
+
+
+def view2_losses(policy, batch, z_ref, twopath=False):
+    """LOG-059. One full forward pass of the first INVAR_FRAC of the batch on view 2, with the noisy actions,
+    flow time and keep mask of the training pass. Returns
+      C line (twopath False): (MSE(z_hat(view 2), sg z_hat), MSE(v(view 2), sg v))
+      D line (twopath True):  (||P (z_hat(view 2) - sg z_hat)||^2 / k, MSE(v(view 2 | sg z_hat), sg v))
+    where v is the predicted flow velocity over the real action dimensions."""
+    from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
+
+    fs, m = _FS["fs"], policy.model
+    b = batch["observation.state"].shape[0]
+    n = max(1, int(round(b * INVAR_FRAC)))
+    acts, noise, time_ = fs._fm
+    v1, keep, last = fs.last_v, fs._keep, fs.last_pred
+    b2 = _view2_batch(batch, n)
+    images, img_masks = policy.prepare_images(b2)
+    state = policy.prepare_state(b2)
+    fs._force_keep = None if keep is None else keep[:n]
+    fs._zcond = z_ref[:n].detach() if twopath else None
+    try:
+        m.forward(images, img_masks, b2[OBS_LANGUAGE_TOKENS], b2[OBS_LANGUAGE_ATTENTION_MASK], state,
+                  acts[:n], noise[:n], time_[:n])
+        z2, v2 = fs.last_pred, fs.last_v
+    finally:
+        fs._force_keep, fs._zcond = None, None
+        fs.last_v, fs._keep, fs.last_pred = v1, keep, last
+    ad = _action_dim(policy)
+    la = ((v2[..., :ad] - v1[:n, :, :ad].detach()) ** 2).mean()
+    dz = (z2 - z_ref[:n].detach().to(z2.dtype)).float()
+    if not twopath:
+        return (dz ** 2).mean(), la
+    P = _FS["P"]
+    lz = ((dz.flatten(1) @ P.T) ** 2).sum(1).mean() / P.shape[0]
+    return lz, la
+
+
+def load_basis(spec, dim, dev):
+    """k x D orthonormal rows: a .npy file (S_k), or random:<k>:<seed> (the equal-size control)."""
+    if spec.startswith("random:"):
+        _, k, seed = spec.split(":")
+        g = torch.Generator().manual_seed(int(seed))
+        q = torch.linalg.qr(torch.randn(dim, int(k), generator=g))[0]
+        P = q.T.contiguous()
+    else:
+        P = torch.as_tensor(np.load(spec), dtype=torch.float32)
+    assert P.shape[1] == dim, f"basis has D={P.shape[1]}, the imagination has {dim}"
+    assert torch.allclose(P @ P.T, torch.eye(P.shape[0]), atol=1e-3), "basis rows are not orthonormal"
+    return P.to(dev)
+
+
+def phase_of_rows(n_rows):
+    """Episode phase of every LIBERO dataset row: (row - episode start) / (episode length - 1)."""
+    from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
+
+    e = LeRobotDatasetMetadata("lerobot/libero").episodes
+    fr, to = np.asarray(e["dataset_from_index"]), np.asarray(e["dataset_to_index"])
+    ph = np.zeros(int(to.max()), dtype=np.float32)
+    for a, z in zip(fr, to):
+        ph[a:z] = np.arange(z - a) / max(1, z - a - 1)
+    assert len(ph) == n_rows, f"phase rows {len(ph)} != cache rows {n_rows}"
+    return ph
+
+
+def progress_loss(fs, index, tgt, z_hat, valid):
+    """Direction B: the progress head reads the true future (trains the head) and the imagination
+    (makes the imagination carry progress); both target the phase of the 1 s future frame."""
+    rd = _FS["reader"]
+    rows = index.detach().cpu().long().numpy().reshape(-1)
+    ph = torch.from_numpy(rd["phase"][rd["fut"][rows]]).to(z_hat.device)
+    v = valid.float()
+    e_true = (fs.progress(tgt.detach()) - ph) ** 2
+    e_imag = (fs.progress(z_hat) - ph) ** 2
+    return ((e_true + e_imag) * v).sum() / v.sum().clamp(min=1.0)
+
+
 def _randconv(x):
     """Random convolution per image (RandConv): random k x k filter mapping 3 -> 3 channels,
     weights ~ N(0, 1/(3 k^2)), output min-max rescaled per image, then mixed with the input by
@@ -490,6 +645,10 @@ def remedy_info():
             "invar_view": INVAR_VIEW if INVAR_W > 0 else None, "gated": GATED,
             "cond_dropout": float(os.environ.get("AUGUR_COND_DROPOUT", "0")) or None,
             "horizon": HORIZON, "t0c_w": T0C_W or None, "pcgrad": PCGRAD, "lang_contrast": LANG_W or None,
+            "actinv": ACTINV_W or None, "twopath": TWOPATH_W or None, "twopath_basis": TWOPATH_BASIS or None,
+            "invar_detach": INVAR_DETACH, "prog": PROG_W > 0, "prog_w": PROG_W or None,
+            "zpert_basis": os.environ.get("AUGUR_ZPERT_BASIS") or None,
+            "zpert_size": float(os.environ.get("AUGUR_ZPERT_SIZE", "0")) or None,
             "lang_margin": LANG_MARGIN if LANG_W > 0 else None, "unc_w": UNC_W or None,
             "unc_tau": float(os.environ.get("AUGUR_UNC_TAU", "0.05")) if UNC_W > 0 else None,
             "mix_true": MIX_P or None}

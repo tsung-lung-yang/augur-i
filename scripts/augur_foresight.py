@@ -37,8 +37,9 @@ TARGET_DIMS = {"t5": 32, "t2": 768}
 
 class Foresight(nn.Module):
     def __init__(self, hidden: int, expert_hidden: int, target: str, mode: str, k: int = 4, ema_tau: float = 0.996,
-                 gated: bool = False, unc: bool = False):
+                 gated: bool = False, unc: bool = False, prog: bool = False):
         super().__init__()
+        self.prog = bool(prog)
         self.gated = bool(gated) and mode == "tt"
         self.unc = bool(unc) and mode == "tt"
         assert target in ("t2", "t3", "t5") and mode in ("tr", "tt")
@@ -55,6 +56,8 @@ class Foresight(nn.Module):
             if self.unc:  # candidate C4 (unregistered until LOG-011): uncertainty-gated imagination
                 self.unc_head = nn.Linear(hidden, 1)
                 self.unc_theta = nn.Parameter(torch.full((1,), UNC_THETA0))
+        if self.prog:  # LOG-059 direction B: episode progress (phase in [0, 1]) read from a (K, d) future
+            self.prog_head = nn.Sequential(nn.Linear(k * d, 256), nn.GELU(), nn.Linear(256, 1))
         self.register_buffer("tgt_mean", torch.zeros(d), persistent=True)
         self.register_buffer("tgt_std", torch.ones(d), persistent=True)
         # runtime state (not saved)
@@ -66,10 +69,19 @@ class Foresight(nn.Module):
         self._q0 = None
         self.last_pred = None
         self.ema = {}
+        # LOG-059 (batch 3), training only; None in every other run:
+        self._zcond = None       # condition the expert on this z instead of its own z_hat (direct-path loss)
+        self._force_keep = None  # reuse a given keep mask (second view of the same samples)
+        self.last_v = None       # last predicted flow velocity v_t (B, T, A)
+        self._fm = None          # (actions, noise, time) of the last training forward
 
     # ---- prediction / conditioning
     def predict(self, h_q):
         return self.head(h_q.float())
+
+    def progress(self, z):
+        """LOG-059 direction B: predicted episode phase in [0, 1] of a (B, K, d) future."""
+        return torch.sigmoid(self.prog_head(z.float().flatten(1))).squeeze(-1)
 
     def set_unc(self, h_q):
         """unc: predicted foresight error e_hat >= 0 from the query outputs, and the per-sample
@@ -101,6 +113,8 @@ class Foresight(nn.Module):
         """Per-sample keep mask for the conditioning tokens (dropout in training, TT_OFF in eval)."""
         if self.mode != "tt":
             self._keep = None
+        elif self._force_keep is not None:
+            self._keep = self._force_keep
         elif TT_OFF:
             self._keep = torch.zeros(b, dtype=torch.bool, device=device)
         elif self.training and COND_DROPOUT > 0:
@@ -183,6 +197,29 @@ ZDIR = _os.environ.get("AUGUR_ZDIR", "")
 ZDIR_SIZE = float(_os.environ.get("AUGUR_ZDIR_SIZE", "0"))
 ZDIR_MODE = _os.environ.get("AUGUR_ZDIR_MODE", "sk")
 _ZDIR = {}
+# LOG-059 (batch 3), path B training (LOG-022, LOG-027 Section 5, LOG-037 Section 4): during TT training, each
+# sample's conditioning (not z_hat itself, so the foresight loss is unchanged) is shifted, with probability
+# 0.5, by AUGUR_ZPERT_SIZE along a random unit direction inside the subspace AUGUR_ZPERT_BASIS (k x D, S_k).
+# Unset in every other run; never active at evaluation.
+ZPERT = _os.environ.get("AUGUR_ZPERT_BASIS", "")
+ZPERT_SIZE = float(_os.environ.get("AUGUR_ZPERT_SIZE", "0"))
+_ZPERT = {}
+
+
+def zpert(z, training):
+    if not (ZPERT and ZPERT_SIZE > 0 and training):
+        return z
+    import numpy as _np
+    st = _ZPERT.get(z.device)
+    if st is None:
+        b = torch.as_tensor(_np.load(ZPERT), dtype=torch.float32, device=z.device)
+        assert b.shape[1] == z[0].numel(), f"AUGUR_ZPERT_BASIS has D={b.shape[1]}, z_hat has {z[0].numel()}"
+        st = _ZPERT[z.device] = (b, torch.Generator(device=z.device).manual_seed(20261206))
+    b, g = st
+    n = z.shape[0]
+    shifted = zdir_shift(z, b, ZPERT_SIZE, "sk", g)
+    m = torch.rand(n, generator=g, device=z.device) < 0.5
+    return torch.where(m[:, None, None], shifted, z)
 
 
 def zdir_shift(z_hat, basis, size, mode, gen):
@@ -204,14 +241,14 @@ UNC_THETA0 = float(_os.environ.get("AUGUR_UNC_THETA", "0"))
 UNC_TAU = float(_os.environ.get("AUGUR_UNC_TAU", "0.05"))
 
 
-def install(policy, target: str, mode: str, k: int = 4, gated: bool = False, unc: bool = False):
+def install(policy, target: str, mode: str, k: int = 4, gated: bool = False, unc: bool = False, prog: bool = False):
     """Attach Foresight to policy.model and patch its prefix/suffix/forward/inference."""
     import lerobot.policies.smolvla.modeling_smolvla as M
 
     m = policy.model
     vwe = m.vlm_with_expert
     hidden = vwe.config.text_config.hidden_size
-    fs = Foresight(hidden, vwe.expert_hidden_size, target, mode, k, gated=gated, unc=unc).to(next(m.parameters()).device)
+    fs = Foresight(hidden, vwe.expert_hidden_size, target, mode, k, gated=gated, unc=unc, prog=prog).to(next(m.parameters()).device)
     m.augur = fs
     orig_prefix, orig_suffix = m.embed_prefix, m.embed_suffix
     chunk = m.config.chunk_size
@@ -256,6 +293,7 @@ def install(policy, target: str, mode: str, k: int = 4, gated: bool = False, unc
             noise = m.sample_noise(actions.shape, actions.device)
         if time is None:
             time = m.sample_time(actions.shape[0], actions.device)
+        fs._fm = (actions, noise, time)
         te = time[:, None, None]
         x_t = te * noise + (1 - te) * actions
         u_t = noise - actions
@@ -271,7 +309,8 @@ def install(policy, target: str, mode: str, k: int = 4, gated: bool = False, unc
             z_hat = fs.predict(queries_of(p_out))
             fs.set_unc(queries_of(p_out))
             fs.last_pred = z_hat
-            fs._cond = fs.cond_tokens(fs.cond_source(z_hat), prefix_embs.dtype)
+            zc = fs._zcond if fs._zcond is not None else zpert(fs.cond_source(z_hat), fs.training)
+            fs._cond = fs.cond_tokens(zc, prefix_embs.dtype)
             try:
                 suffix_embs, suffix_pad, suffix_att = m.embed_suffix(x_t, time)
             finally:
@@ -286,12 +325,14 @@ def install(policy, target: str, mode: str, k: int = 4, gated: bool = False, unc
                                   inputs_embeds=[None, suffix_embs], use_cache=True)
             suffix_out = outs[1][:, -chunk:].to(dtype=torch.float32)
             v_t = m.action_out_proj(suffix_out)
+            fs.last_v = v_t
             return F.mse_loss(u_t, v_t, reduction="none")
         if fs.mode == "tt":
             p_out, _ = prefix_only(prefix_embs, prefix_pad, prefix_att)
             z_hat = fs.predict(queries_of(p_out))
             fs.set_unc(queries_of(p_out))
-            fs._cond = fs.cond_tokens(fs.cond_source(z_hat), prefix_embs.dtype)
+            zc = fs._zcond if fs._zcond is not None else zpert(fs.cond_source(z_hat), fs.training)
+            fs._cond = fs.cond_tokens(zc, prefix_embs.dtype)
         try:
             suffix_embs, suffix_pad, suffix_att = m.embed_suffix(x_t, time)
         finally:
@@ -309,6 +350,7 @@ def install(policy, target: str, mode: str, k: int = 4, gated: bool = False, unc
         fs.last_pred = z_hat
         suffix_out = suffix_out[:, -chunk:].to(dtype=torch.float32)
         v_t = m.action_out_proj(suffix_out)
+        fs.last_v = v_t
         return F.mse_loss(u_t, v_t, reduction="none")
 
     def sample_actions(images, img_masks, lang_tokens, lang_masks, state, noise=None, **kwargs):
@@ -441,7 +483,7 @@ def load_for_eval(policy, path):
     if info.get("target", "none") in (None, "none"):
         return None
     fs = install(policy, info["target"], info["mode"], int(info.get("k", 4)), gated=bool(info.get("gated", False)),
-                 unc=bool(info.get("unc", False)))
+                 unc=bool(info.get("unc", False)), prog=bool(info.get("prog", False)))
     fs.load_state_dict(load_file(str(p / "augur.safetensors")), strict=True)
     fs.eval()
     return fs
