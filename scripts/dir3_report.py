@@ -12,7 +12,13 @@ Registered (LOG-059), on T3-TT s0, signal fs:
   (D3-b) AUC(fs) >= AUC(rk) + 0.05
 Descriptive: sk and pg on T3-TT s0; fs and rk on T2-TT s0; paired bootstrap 90% intervals.
 This is a claim about detecting trouble, separate from selection; it does not replace any gate.
+
+LOG-060 (confirmation): --confirm reads the fresh run runs/eval/rlog/t3_tt_s0_c7/plus (44 dev episodes never used by
+any ruler or lookahead readout: every 10th row, offset 7) with the same signal and registered bars:
+  (D3-c) AUC(fs) >= 0.60        (D3-d) AUC(fs) >= AUC(rk) + 0.05
+and, descriptively, the pooled 88 episodes (check-up + confirmation).
 """
+import argparse
 import csv
 import glob
 import os
@@ -21,7 +27,12 @@ import numpy as np
 
 PLUS = ["Background Textures", "Camera Viewpoints", "Language Instructions", "Light Conditions",
         "Objects Layout", "Robot Initial States", "Sensor Noise"]
+ap = argparse.ArgumentParser()
+ap.add_argument("--confirm", action="store_true")
+A = ap.parse_args()
 RUNS = {"T3-TT s0": "runs/eval/rlog/t3_tt_s0/plus", "T2-TT s0": "runs/eval/rlog/t2_tt_s0/plus"}
+if A.confirm:
+    RUNS = {"T3-TT s0 (fresh, offset 7)": "runs/eval/rlog/t3_tt_s0_c7/plus"}
 
 
 def auc(score, fail):
@@ -77,6 +88,23 @@ for model, d in RUNS.items():
         res[model][nm] = (a, sc)
         print(f"  signal {nm:3s}: AUC {a:.3f} [90% {lo:.3f}, {hi:.3f}]")
 
+if A.confirm:
+    t3 = res.get("T3-TT s0 (fresh, offset 7)", {})
+    if "fs" in t3 and "rk" in t3:
+        a, r = t3["fs"][0], t3["rk"][0]
+        print(f"(D3-c) AUC(fs) on fresh episodes {a:.3f} >= 0.60: {'holds' if a >= 0.60 else 'not shown'}")
+        print(f"(D3-d) AUC(fs) - AUC(rk) {a - r:+.3f} >= 0.05: {'holds' if a - r >= 0.05 else 'not shown'}")
+        print(f"direction 3 confirmation: {'reproduced' if a >= 0.60 and a - r >= 0.05 else 'not reproduced'}")
+        e0, n0 = episodes("runs/eval/rlog/t3_tt_s0/plus")
+        if e0:
+            pooled = e0 + episodes(RUNS["T3-TT s0 (fresh, offset 7)"])[0]
+            f = [e["succ"] == 0 for e in pooled]
+            for nm in ("fs", "rk"):
+                j = n0.index(nm)
+                print(f"  descriptive, pooled {len(pooled)} episodes: AUC({nm}) {auc([e['lev'][j] for e in pooled], f):.3f}")
+    else:
+        print("(D3-c), (D3-d): no confirmation logs")
+    raise SystemExit(0)
 t3 = res.get("T3-TT s0", {})
 if "fs" in t3 and "rk" in t3:
     a, r = t3["fs"][0], t3["rk"][0]
