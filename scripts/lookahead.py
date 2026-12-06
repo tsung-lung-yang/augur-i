@@ -186,6 +186,15 @@ class Lookahead:
             self.pgen = torch.Generator().manual_seed(SEED + 101)
             self.rlog = []
             out = orig(*a, **k)
+            if self.mode == "prog" and self.rlog and os.environ.get("AUGUR_LA_LOGDIR"):  # LOG-062 diagnostics
+                import __main__
+
+                c = getattr(__main__, "ENV_CHUNK", {}).get(id(self.env), -1)
+                d = os.environ["AUGUR_LA_LOGDIR"]
+                os.makedirs(d, exist_ok=True)
+                np.savez(f"{d}/c{c:04d}.npz", prog=np.stack([x[0] for x in self.rlog]),
+                         succ=np.stack([x[1] for x in self.rlog]), pick=np.stack([x[2] for x in self.rlog]),
+                         zprog=np.stack([x[3] for x in self.rlog]), fsd=np.stack([x[4] for x in self.rlog]))
             if self.mode == "rlog" and self.rlog and os.environ.get("AUGUR_LA_LOGDIR"):
                 import __main__
 
@@ -280,6 +289,11 @@ class Lookahead:
             env = self.env
             env.call("la_save")
             score = torch.full((b, self.n), float("inf"))
+            plog = self.mode == "prog" and bool(os.environ.get("AUGUR_LA_LOGDIR"))
+            if plog:  # LOG-062: raw progress, success, imagination progress and disagreement per candidate
+                p_raw = torch.zeros((b, self.n))
+                f_raw = torch.zeros((b, self.n))
+                s_all = torch.zeros((b, self.n), dtype=torch.bool)
             for k in range(self.n):
                 acts = np.stack([self._env_action(C[k, :, t]) for t in range(H_LA)], axis=1)  # (B, H_LA, A)
                 res = env.call("la_rollout", acts)
@@ -287,6 +301,9 @@ class Lookahead:
                 tgt = self._targets(_stack([r[0] for r in res]))
                 if self.mode == "prog":
                     s = -policy_progress(self.policy, tgt.to(z.device))
+                    if plog:
+                        p_raw[:, k] = -s
+                        f_raw[:, k] = self.AF.foresight_error(z, tgt.to(z.device)).float().cpu()
                 elif self.mode == "sk":
                     if isinstance(self.basis, int):
                         g = torch.Generator().manual_seed(SEED)
@@ -296,10 +313,15 @@ class Lookahead:
                 else:
                     s = self.AF.foresight_error(z, tgt.to(z.device)).float().cpu()
                 succ = torch.tensor([r[1] for r in res])
+                if self.mode == "prog" and plog:
+                    s_all[:, k] = succ
                 s[succ] = -2.0 if self.mode == "prog" else -1.0
                 self.stats["succ_pick"] += int(succ.sum())
                 score[:, k] = s
             pick = score.argmin(1)
+            if self.mode == "prog" and plog:
+                zp = policy_progress(self.policy, z)
+                self.rlog.append((p_raw.numpy(), s_all.numpy(), pick.numpy(), zp.numpy(), f_raw.numpy()))
         return C[pick.to(C.device), torch.arange(b, device=C.device)]
 
 
