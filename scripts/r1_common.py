@@ -8,6 +8,7 @@ PLUS = ["Background Textures", "Camera Viewpoints", "Language Instructions", "Li
 KEY = ("suite", "orig_task", "category", "task_ids_index", "rep")
 CK_B = "runs/train/pilot2/b_prog_t3tt_s0/checkpoints/030000/pretrained_model"
 CK_B1 = "runs/train/pilot2/b_prog_t3tt_s1/checkpoints/030000/pretrained_model"
+CK_T3 = "runs/train/pilot/t3_tt_s0/checkpoints/030000/pretrained_model"  # T3-TT s0 (the W1 / S4 model)
 EVAL_ENV = {"HF_HUB_OFFLINE": "1", "MUJOCO_GL": "egl", "GALLIUM_DRIVER": "d3d12"}
 R1 = Path("runs/r1")
 CHOICE = R1 / "choice.txt"

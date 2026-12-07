@@ -41,7 +41,13 @@ At every new action chunk (every n_action_steps env steps), for a TT foresight p
      each is run open loop for 30 steps with outcome frames at 10, 20 and 30 steps (1, 2, 3 s; progress head,
      success so far, and the 1 s foresight error are logged), and candidate k is executed. The rest of the episode
      is the plain policy. Twelve runs (3 calls x 4 candidates) of the same episodes give, per call, the eventual
-     outcome of each candidate. Logs: AUGUR_LA_LOGDIR/c<chunk>.npz (prog, succ, fsd, zprog, a0, call, k).
+     outcome of each candidate. Logs: AUGUR_LA_LOGDIR/c<chunk>.npz (prog, succ, fsd, zprog, a0, call, k; from LOG-067
+     also tgt, the candidates' outcome targets (B, N, 3, K, d) in float16, so a new progress head can be scored offline).
+     mode d4 (LOG-067, design D4, N = 1, run with n_action_steps 1): the plain policy with per-env action buffers.
+     Every env replans every 5 steps (the plain schedule); at those grid steps the 1 s imagination error of the plan
+     made 10 steps earlier is computed as fs_log does (foresight_error of z_hat(t - 10) against the target of the
+     current frame). If it is >= AUGUR_D4_THETA, that env replans every 2 steps for the next 10 steps. theta = inf
+     gives the plain schedule through the same code (the D4 baseline). Logs per grid step: step, err, trig.
   3. The chosen chunk enters the action queue as usual (its first n_action_steps are executed).
 The executed course of an episode is the real one: lookahead steps use the raw LIBERO env
 (no LeRobot step, no auto-reset) and every sub-env is restored before the real step.
@@ -172,7 +178,8 @@ class Lookahead:
         import fs_targets
 
         self.E, self.AF, self.policy, self.mode, self.n = E, AF, policy, mode, n
-        self.T = fs_targets.Targets(policy, ckpt_dir) if mode in ("fs", "sk", "rlog", "prog", "ceil", "bdir3") and n > 1 else None
+        self.T = (fs_targets.Targets(policy, ckpt_dir)
+                  if (mode in ("fs", "sk", "rlog", "prog", "ceil", "bdir3") and n > 1) or mode == "d4" else None)
         if mode in ("prog", "ceil", "bdir3") and n > 1:
             assert getattr(policy.model.augur, "prog", False), f"{mode} lookahead needs a model trained with AUGUR_PROG"
         self.h = int(os.environ.get("AUGUR_LA_H", str(H_LA))) if mode in ("prog", "bdir3") else H_LA  # LOG-066 (D3)
@@ -183,6 +190,11 @@ class Lookahead:
             assert 0 <= self.ceil_k < n and 30 <= policy.config.chunk_size
         if mode == "bdir3":
             self.theta = float(os.environ["AUGUR_BDIR3_THETA"])
+        if mode == "d4":  # LOG-067
+            assert n == 1 and int(policy.config.n_action_steps) == 1, "d4 needs d4:1 and --n_action_steps 1"
+            self.theta = float(os.environ["AUGUR_D4_THETA"])
+            self.imgs = None
+            self._d4_reset()
 
         self.basis = None
         self.rulers, self.rlog, self.rk = [], [], None
@@ -224,6 +236,8 @@ class Lookahead:
             self.pgen = torch.Generator().manual_seed(SEED + 101)
             self.rlog = []
             self.ncall = 0
+            if self.mode == "d4":
+                self._d4_reset()
             out = orig(*a, **k)
             if self.mode in ("prog", "bdir3") and self.rlog and os.environ.get("AUGUR_LA_LOGDIR"):  # LOG-062 diagnostics
                 import __main__
@@ -235,6 +249,14 @@ class Lookahead:
                 np.savez(f"{d}/c{c:04d}.npz", prog=np.stack([x[0] for x in self.rlog]),
                          succ=np.stack([x[1] for x in self.rlog]), pick=np.stack([x[2] for x in self.rlog]),
                          zprog=np.stack([x[3] for x in self.rlog]), fsd=np.stack([x[4] for x in self.rlog]), **extra)
+            if self.mode == "d4" and self.dlog and os.environ.get("AUGUR_LA_LOGDIR"):  # LOG-067
+                import __main__
+
+                c = getattr(__main__, "ENV_CHUNK", {}).get(id(self.env), -1)
+                d = os.environ["AUGUR_LA_LOGDIR"]
+                os.makedirs(d, exist_ok=True)
+                np.savez(f"{d}/c{c:04d}.npz", step=np.array([x[0] for x in self.dlog]),
+                         err=np.stack([x[1] for x in self.dlog]), trig=np.stack([x[2] for x in self.dlog]))
             if self.mode == "ceil" and os.environ.get("AUGUR_LA_LOGDIR"):  # LOG-066 per-step ceiling
                 import __main__
 
@@ -260,6 +282,8 @@ class Lookahead:
 
     def hook(self, z_hat, images):
         self.z = z_hat.detach()
+        if self.mode == "d4":
+            self.imgs = images
         return z_hat
 
     def _noise(self, b):
@@ -296,6 +320,8 @@ class Lookahead:
         b = batch["observation.state"].shape[0]
         if self.mode == "ceil" and self.n > 1:
             return self._ceil(batch, b, kwargs)
+        if self.mode == "d4":
+            return self._d4(batch, b, kwargs)
         cands, z = [], None
         for _ in range(self.n):
             self.z = None
@@ -407,6 +433,7 @@ def _ceil_impl(self, batch, b, kwargs):
     P = torch.zeros((b, self.n, M))
     S = torch.zeros((b, self.n, M), dtype=torch.bool)
     F = torch.zeros((b, self.n))
+    TG = [[None] * M for _ in range(self.n)]
     for k in range(self.n):
         acts = np.stack([self._env_action(C[k, :, t]) for t in range(M * EV)], axis=1)  # (B, 30, A)
         res = env.call("la_rollout_marks", acts, EV)
@@ -414,16 +441,67 @@ def _ceil_impl(self, batch, b, kwargs):
         for m in range(M):
             tgt = self._targets(_stack([r[m][0] for r in res])).to(z.device)
             P[:, k, m] = policy_progress(self.policy, tgt)
+            TG[k][m] = tgt.detach().to(torch.float16).cpu()
             S[:, k, m] = torch.tensor([r[m][1] for r in res])
             if m == 0:
                 F[:, k] = self.AF.foresight_error(z, tgt).float().cpu()
     self.rlog.append({"call": np.int64(c), "k": np.int64(self.ceil_k), "prog": P.numpy(), "succ": S.numpy(),
                       "fsd": F.numpy(), "zprog": policy_progress(self.policy, z).numpy(),
-                      "a0": C[:, :, 0].float().cpu().numpy().transpose(1, 0, 2)})
+                      "a0": C[:, :, 0].float().cpu().numpy().transpose(1, 0, 2),
+                      "tgt": torch.stack([torch.stack(TG[k], 1) for k in range(self.n)], 1).numpy()})  # (B, N, M, K, d)
     return C[self.ceil_k]
 
 
 Lookahead._ceil = _ceil_impl
+
+
+def _d4_reset(self):
+    self.dstep, self.buf, self.pos, self.short_until, self.zgrid, self.dlog = 0, None, None, None, {}, []
+
+
+@torch.no_grad()
+def _d4_impl(self, batch, b, kwargs):
+    """LOG-067 design D4 (mode d4): see the module docstring."""
+    st = self.dstep
+    self.dstep += 1
+    if self.buf is None or self.buf.shape[0] != b:
+        self.pos = torch.full((b,), 10 ** 6, dtype=torch.long)
+        self.short_until = torch.full((b,), -1, dtype=torch.long)
+        self.buf = None
+    grid = st % 5 == 0
+    need = torch.full((b,), grid, dtype=torch.bool) | ((self.short_until > st) & (self.pos >= 2))
+    if need.any():
+        self.z, self.imgs = None, None
+        new = self._orig_chunk(batch, self._noise(b), **kwargs)
+        dev = new.device
+        if self.buf is None:
+            self.buf = new.clone()
+        else:
+            self.buf[need.to(dev)] = new[need.to(dev)]
+        self.pos[need] = 0
+        if grid:
+            assert self.z is not None and self.imgs is not None, "d4 needs a TT foresight policy"
+            err = torch.full((b,), float("nan"))
+            trig = torch.zeros((b,), dtype=torch.bool)
+            if st - 10 in self.zgrid:
+                tgt = self.T.frame_target(self.imgs[0])
+                err = self.AF.foresight_error(self.zgrid[st - 10].to(tgt.device), tgt).float().cpu()
+                trig = err >= self.theta
+                self.short_until[trig] = st + 10
+                self.stats["trig"] += int(trig.sum())
+            self.zgrid[st] = self.z.detach()
+            self.zgrid.pop(st - 15, None)
+            self.dlog.append((st, err.numpy(), trig.numpy()))
+    dev = self.buf.device
+    a = self.buf[torch.arange(b, device=dev), self.pos.to(dev)]
+    self.pos += 1
+    out = self.buf.clone()
+    out[:, 0] = a
+    return out
+
+
+Lookahead._d4_reset = _d4_reset
+Lookahead._d4 = _d4_impl
 
 
 @torch.no_grad()
@@ -444,8 +522,8 @@ def install(E, policy, ckpt_dir):
     spec = os.environ["AUGUR_LOOKAHEAD"]
     mode, n = spec.split(":")
     n = int(n)
-    assert mode in ("fs", "med", "sk", "rlog", "prog", "ceil", "bdir3") and n >= 1, \
-        f"AUGUR_LOOKAHEAD={spec}: use fs:<N>, med:<N>, sk:<N>, rlog:<N>, prog:<N>, ceil:<N> or bdir3:<N>"
+    assert mode in ("fs", "med", "sk", "rlog", "prog", "ceil", "bdir3", "d4") and n >= 1, \
+        f"AUGUR_LOOKAHEAD={spec}: use fs:<N>, med:<N>, sk:<N>, rlog:<N>, prog:<N>, ceil:<N>, bdir3:<N> or d4:1"
     if getattr(policy.model, "augur", None) is None or policy.model.augur.mode != "tt":
         assert mode == "med" or n == 1, "fs/sk lookahead needs a TT foresight policy"
     la = Lookahead(E, policy, ckpt_dir, mode, n)

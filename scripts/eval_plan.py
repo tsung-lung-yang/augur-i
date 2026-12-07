@@ -81,7 +81,7 @@ for suite in args.suites.split(","):
     env.pop("AUGUR_LA_LOGDIR", None)
     if env.get("AUGUR_LOOKAHEAD", "").startswith("rlog:"):  # ruler check-up (LOG-054): per-call ruler scores
         env["AUGUR_LA_LOGDIR"] = str(sdir / "rlog")
-    if env.get("AUGUR_LOOKAHEAD", "").startswith(("prog:", "bdir3:", "ceil:")):  # LOG-062 / LOG-066: per-call logs
+    if env.get("AUGUR_LOOKAHEAD", "").startswith(("prog:", "bdir3:", "ceil:", "d4:")):  # LOG-062 / LOG-066: per-call logs
         env["AUGUR_LA_LOGDIR"] = str(sdir / "plog")
     cmd = [
         sys.executable, str(here / "eval_mixed.py"),

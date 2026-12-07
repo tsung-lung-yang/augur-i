@@ -1,14 +1,16 @@
-"""Round-1 job runner (LOG-066): python scripts/r1_run.py b1_train | b1_n1 | b1_sel | bd3_sel | d3_sel
-Runs only if runs/r1/choice.txt (r1_decide.py) and, for the new lookahead uses, runs/r1/smoke.txt allow it; writes
+"""Round-1 job runner (LOG-066, LOG-067):
+  python scripts/r1_run.py b1_train | b1_n1 | b1_sel | bd3_sel | d3_sel | d4_never | d4_sel | d4_ctrl
+                           | d1_collect | d1_train | d1_spec | d1_sel
+Runs only if runs/r1/choice.txt (r1_decide.py) and, for a new use, runs/r1/smoke.txt allow it; writes
 runs/r1/<what>.done ("ok", "failed ..." or "not-run (...)") and always exits 0, so the queue moves on. A failed
-evaluation is retried once at batch 5 (partial output moved aside)."""
+evaluation is retried once at half the batch (partial output moved aside)."""
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from r1_common import CHOICE, CK_B, CK_B1, EVAL_ENV, R1, SMOKE, line_has, line_value
+from r1_common import CHOICE, CK_B, CK_B1, CK_T3, EVAL_ENV, R1, SMOKE, line_has, line_value, load
 
 what = sys.argv[1]
 R1.mkdir(parents=True, exist_ok=True)
@@ -21,50 +23,83 @@ def finish(text):
     sys.exit(0)
 
 
-def evaluate(policy, out, env_extra):
-    for bsz in ("10", "5"):
+def evaluate(policy, out, env_extra, batch=10, extra=()):
+    rc = 1
+    for bsz in (batch, max(1, batch // 2)):
         o = Path(out)
         if (o / "results.csv").exists():
             return 0
         if o.exists():
             o.rename(str(o) + time.strftime(".partial_%m%d_%H%M%S"))
         env = dict(os.environ, **EVAL_ENV, **env_extra)
-        print(f"[{time.strftime('%m-%d %H:%M')}] {what}: {env_extra} batch {bsz} -> {out}", flush=True)
-        rc = subprocess.run([sys.executable, "scripts/eval_plan.py", "--policy", policy, "--phase", "pilot", "--batch", bsz,
-                             "--out", out], env=env).returncode
+        if "AUGUR_LOOKAHEAD" not in env_extra:
+            env.pop("AUGUR_LOOKAHEAD", None)
+        print(f"[{time.strftime('%m-%d %H:%M')}] {what}: {env_extra} {list(extra)} batch {bsz} -> {out}", flush=True)
+        rc = subprocess.run([sys.executable, "scripts/eval_plan.py", "--policy", str(policy), "--phase", "pilot",
+                             "--batch", str(bsz), "--out", out, *extra], env=env).returncode
         if rc == 0 and (o / "results.csv").exists():
             return 0
     return rc or 1
 
 
+def need(prefix, smoke=None):
+    v = line_value(CHOICE, prefix) or ""
+    if not v.startswith("run: yes"):
+        finish(f"not-run ({prefix}: {v or 'no choice file'})")
+    if smoke and not line_has(SMOKE, f"(smoke-{smoke})", "ok"):
+        finish(f"not-run (the {smoke} smoke test did not pass)")
+    return v
+
+
+def done(rc):
+    finish("ok" if rc == 0 else f"failed rc={rc}")
+
+
 if what.startswith("b1_"):
-    if not line_has(CHOICE, "(R1-BCONF)", "run: yes"):
-        finish("not-run (R1-BCONF: no)")
+    need("(R1-BCONF)")
     if what == "b1_train":
         rc = subprocess.run([sys.executable, "scripts/batch3.py", "--item", "b_prog_t3tt_s1", "--train_only"]).returncode
-        ok = rc == 0 and os.path.exists(f"{CK_B1}/model.safetensors")
-        finish("ok" if ok else f"failed rc={rc}")
+        done(0 if rc == 0 and os.path.exists(f"{CK_B1}/model.safetensors") else (rc or 1))
     if not os.path.exists(f"{CK_B1}/model.safetensors"):
         finish("not-run (no seed-1 checkpoint)")
-    spec = "fs:1" if what == "b1_n1" else "prog:4"
-    rc = evaluate(CK_B1, f"runs/r1/b1/{what[3:]}/plus", {"AUGUR_LOOKAHEAD": spec})
-    finish("ok" if rc == 0 else f"failed rc={rc}")
+    done(evaluate(CK_B1, f"runs/r1/b1/{what[3:]}/plus", {"AUGUR_LOOKAHEAD": "fs:1" if what == "b1_n1" else "prog:4"}))
 if what == "bd3_sel":
-    v = line_value(CHOICE, "(R1-BD3)") or ""
-    if not v.startswith("run: yes"):
-        finish(f"not-run (R1-BD3: {v or 'no choice file'})")
-    if not line_has(SMOKE, "(smoke-bd3)", "ok"):
-        finish("not-run (the bd3 smoke test did not pass)")
-    theta = v.split("theta=")[1].split()[0]
-    rc = evaluate(CK_B, "runs/r1/bd3/sel/plus", {"AUGUR_LOOKAHEAD": "bdir3:4", "AUGUR_BDIR3_THETA": theta})
-    finish("ok" if rc == 0 else f"failed rc={rc}")
+    v = need("(R1-BD3)", "bd3")
+    done(evaluate(CK_B, "runs/r1/bd3/sel/plus", {"AUGUR_LOOKAHEAD": "bdir3:4", "AUGUR_BDIR3_THETA": v.split("theta=")[1].split()[0]}))
 if what == "d3_sel":
-    v = line_value(CHOICE, "(R1-D3)") or ""
+    v = need("(R1-D3)", "d3")
+    done(evaluate(CK_B, "runs/r1/d3/sel/plus", {"AUGUR_LOOKAHEAD": "prog:4", "AUGUR_LA_H": v.split("H=")[1].split()[0]}))
+if what.startswith("d4_"):
+    v = need("(R1-D4)", "d4")
+    theta = {"d4_never": "inf", "d4_sel": v.split("theta=")[1].split()[0], "d4_ctrl": "-inf"}[what]
+    if what == "d4_ctrl":
+        a, b = load("runs/r1/d4/never/plus/results.csv"), load("runs/r1/d4/sel/plus/results.csv")
+        if not a or not b:
+            finish("not-run (the D4 gate is not complete)")
+        k = sorted(set(a) & set(b))
+        if 100 * (sum(b[i] for i in k) - sum(a[i] for i in k)) / len(k) < 3:
+            finish("not-run (the D4 gate does not pass; the control is needed only if it does)")
+    done(evaluate(CK_T3, f"runs/r1/d4/{what[3:]}/plus", {"AUGUR_LOOKAHEAD": "d4:1", "AUGUR_D4_THETA": theta},
+                  batch=8, extra=("--n_action_steps", "1")))
+if what == "d1_collect":
+    need("(R1-D1)", "d1c")
+    rc = subprocess.run([sys.executable, "scripts/r1_d1.py", "plan"]).returncode
+    if rc:
+        finish(f"failed rc={rc} (plan)")
+    done(evaluate(CK_B, "runs/r1/d1/collect/plus", {"AUGUR_FS_SAVE_TGT": "1"}, batch=8,
+                  extra=("--plan", "runs/r1/d1/plan.csv", "--fs_log")))
+if what in ("d1_train", "d1_spec"):
+    need("(R1-D1)")
+    if not os.path.exists("runs/r1/d1/collect/plus/results.csv"):
+        finish("not-run (no collection)")
+    if what == "d1_spec" and not os.path.exists("runs/r1/d1/ckpt/augur.safetensors"):
+        finish("not-run (no D1 head)")
+    out = open("runs/r1/d1/spec.txt", "w") if what == "d1_spec" else None
+    rc = subprocess.run([sys.executable, "scripts/r1_d1.py", what[3:]], stdout=out).returncode
+    done(rc)
+if what == "d1_sel":
+    v = line_value("runs/r1/d1/spec.txt", "(D1-GATE)") or ""
     if not v.startswith("run: yes"):
-        finish(f"not-run (R1-D3: {v or 'no choice file'})")
-    if not line_has(SMOKE, "(smoke-d3)", "ok"):
-        finish("not-run (the d3 smoke test did not pass)")
-    h = v.split("H=")[1].split()[0]
-    rc = evaluate(CK_B, "runs/r1/d3/sel/plus", {"AUGUR_LOOKAHEAD": "prog:4", "AUGUR_LA_H": h})
-    finish("ok" if rc == 0 else f"failed rc={rc}")
+        finish(f"not-run (D1-GATE: {v or 'no spec file'})")
+    done(evaluate("runs/r1/d1/ckpt", "runs/r1/d1/sel/plus", {"AUGUR_LOOKAHEAD": "prog:4", "AUGUR_LA_H": v.split("H=")[1].split()[0]}))
 sys.exit(f"unknown job {what}")

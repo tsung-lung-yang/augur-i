@@ -65,6 +65,7 @@ ITEMS = {  # name: (mode, seed, switches)
     "m_invarrc_t3tr_s1": ("tr", 1, {"AUGUR_INVAR": "1.0", "AUGUR_INVAR_VIEW": "randconv"}),  # LOG-053 rule
     "m_invar_t3tr_s2": ("tr", 2, {"AUGUR_INVAR": "1.0"}),
     "m_invar_t3tr_s3": ("tr", 3, {"AUGUR_INVAR": "1.0"}),
+    "m_invar_t3tr_s4": ("tr", 4, {"AUGUR_INVAR": "1.0"}),  # LOG-067: the fourth seed promised in Stage 1
 }
 
 

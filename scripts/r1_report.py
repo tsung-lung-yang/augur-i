@@ -33,3 +33,20 @@ b0 = line_has("runs/eval/bgate/report.txt", "(B-gate)", "passes") and not line_h
 print(f"(REASONING) direction B confirmed (seed 0 and seed 1 pass): {'yes' if (b0 and c1) else 'no'}")
 gate("R1-D3 gate", "runs/r1/d3/sel/plus/results.csv", BN1)
 gate("R1-BD3 gate", "runs/r1/bd3/sel/plus/results.csv", BN1)
+# LOG-067
+d4 = gate("R1-D4 gate", "runs/r1/d4/sel/plus/results.csv", "runs/r1/d4/never/plus/results.csv")
+nv, w1 = load("runs/r1/d4/never/plus/results.csv"), load("runs/eval/w1/t3_tt_s0/plus/results.csv")
+if nv and w1:
+    k = sorted(set(nv) & set(w1))
+    dd = 100 * (np.mean([nv[i] for i in k]) - np.mean([w1[i] for i in k]))
+    print(f"(R1-D4 check) the D4 code with theta = inf vs the W1 run of the same model: {dd:+.1f} "
+          f"({'within' if abs(dd) <= 5 else 'OUTSIDE'} +/-5; outside means the D4 code itself changes the policy)")
+gate("R1-D4 control", "runs/r1/d4/ctrl/plus/results.csv", "runs/r1/d4/never/plus/results.csv")
+if d4:
+    a, b = load("runs/r1/d4/sel/plus/results.csv"), load("runs/r1/d4/ctrl/plus/results.csv")
+    if a and b:
+        k = sorted(set(a) & set(b))
+        dd = 100 * (np.mean([a[i] for i in k]) - np.mean([b[i] for i in k]))
+        print(f"(R1-D4 detection) D4 - always-short {dd:+.1f} >= +2: {'holds' if dd >= 2 else 'not shown'} "
+              "(the gain needs the detection, not only more replanning)")
+gate("R1-D1 gate", "runs/r1/d1/sel/plus/results.csv", BN1)
