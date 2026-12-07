@@ -50,3 +50,28 @@ if d4:
         print(f"(R1-D4 detection) D4 - always-short {dd:+.1f} >= +2: {'holds' if dd >= 2 else 'not shown'} "
               "(the gain needs the detection, not only more replanning)")
 gate("R1-D1 gate", "runs/r1/d1/sel/plus/results.csv", BN1)
+# LOG-068: whether D2 is indicated (registered before any of its inputs is seen; D2 itself is designed on 2026-12-11)
+import json  # noqa: E402
+import re  # noqa: E402
+
+try:
+    cj = json.load(open("runs/r1/ceiling.json"))
+except (OSError, ValueError):
+    cj = {"complete": False}
+sb = "runs/spec/b_report.txt"
+s3 = line_has(sb, "(S3a)", "holds") and not line_has(sb, "(S3b)", "not shown")
+preds, src = [], ""
+try:
+    txt = open("runs/r1/d1/spec.txt").read()
+    preds = [float(m) for m in re.findall(r"D1 head at \d s: .*predicted gate gain ([+-][\d.]+|nan)", txt)]
+    src = "D1 head"
+except OSError:
+    pass
+if not preds and cj.get("complete"):
+    preds, src = [cj[f"S6_prog{h}"]["pred"] for h in (1, 2, 3)], "direction-B head (D1 not run)"
+if not cj.get("complete") or not preds:
+    print("(R1-D2) D2 indicated: unknown (no ceiling or no S6)")
+else:
+    ok = cj["G_step"] >= 3 and not s3 and all(not (p >= 3) for p in preds)
+    print(f"(R1-D2) D2 indicated: {'yes' if ok else 'no'} (G_step {cj['G_step']:+.1f}; S3 {'holds' if s3 else 'not shown'}; "
+          f"S6 of the {src} at 1/2/3 s: {', '.join(f'{p:+.1f}' for p in preds)})")
