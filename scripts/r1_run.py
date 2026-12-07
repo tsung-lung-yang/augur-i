@@ -1,6 +1,6 @@
 """Round-1 job runner (LOG-066, LOG-067):
   python scripts/r1_run.py b1_train | b1_n1 | b1_sel | bd3_sel | d3_sel | d4_never | d4_sel | d4_ctrl
-                           | d1_collect | d1_train | d1_spec | d1_sel
+                           | d1_collect | d1_train | d1_spec | d1_sel | d2_train | d2_spec | d2_sel (LOG-069)
 Runs only if runs/r1/choice.txt (r1_decide.py) and, for a new use, runs/r1/smoke.txt allow it; writes
 runs/r1/<what>.done ("ok", "failed ..." or "not-run (...)") and always exits 0, so the queue moves on. A failed
 evaluation is retried once at half the batch (partial output moved aside)."""
@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from r1_common import CHOICE, CK_B, CK_B1, CK_T3, EVAL_ENV, R1, SMOKE, line_has, line_value, load
+from r1_common import CHOICE, CK_B, CK_B1, CK_T3, EVAL_ENV, R1, SMOKE, d2_indicated, line_has, line_value, load
 
 what = sys.argv[1]
 R1.mkdir(parents=True, exist_ok=True)
@@ -82,11 +82,17 @@ if what.startswith("d4_"):
     done(evaluate(CK_T3, f"runs/r1/d4/{what[3:]}/plus", {"AUGUR_LOOKAHEAD": "d4:1", "AUGUR_D4_THETA": theta},
                   batch=8, extra=("--n_action_steps", "1")))
 if what == "d1_collect":
-    need("(R1-D1)", "d1c")
+    v = line_value(CHOICE, "(R1-D1)") or ""
+    if not v.startswith("run: yes"):  # LOG-069: D2 needs the same collection even when D1 itself is not run
+        ok, why = d2_indicated(use_d1=False)
+        if not ok:
+            finish(f"not-run ((R1-D1): {v or 'no choice file'}; D2: {why})")
+    if not line_has(SMOKE, "(smoke-d1c)", "ok"):
+        finish("not-run (the d1c smoke test did not pass)")
     rc = subprocess.run([sys.executable, "scripts/r1_d1.py", "plan"]).returncode
     if rc:
         finish(f"failed rc={rc} (plan)")
-    done(evaluate(CK_B, "runs/r1/d1/collect/plus", {"AUGUR_FS_SAVE_TGT": "1"}, batch=8,
+    done(evaluate(CK_B, "runs/r1/d1/collect/plus", {"AUGUR_FS_SAVE_TGT": "1", "AUGUR_FS_SAVE_RICH": "1"}, batch=8,
                   extra=("--plan", "runs/r1/d1/plan.csv", "--fs_log")))
 if what in ("d1_train", "d1_spec"):
     need("(R1-D1)")
@@ -97,6 +103,25 @@ if what in ("d1_train", "d1_spec"):
     out = open("runs/r1/d1/spec.txt", "w") if what == "d1_spec" else None
     rc = subprocess.run([sys.executable, "scripts/r1_d1.py", what[3:]], stdout=out).returncode
     done(rc)
+if what in ("d2_train", "d2_spec"):  # LOG-069
+    ok, why = d2_indicated()
+    if not ok:
+        finish(f"not-run (D2 not indicated: {why})")
+    if not line_has(SMOKE, "(smoke-d2)", "ok"):
+        finish("not-run (the d2 smoke test did not pass)")
+    if not os.path.exists("runs/r1/d1/collect/plus/results.csv"):
+        finish("not-run (no collection)")
+    if what == "d2_spec" and not os.path.exists("runs/r1/d2/head.safetensors"):
+        finish("not-run (no D2 head)")
+    os.makedirs("runs/r1/d2", exist_ok=True)
+    out = open("runs/r1/d2/spec.txt", "w") if what == "d2_spec" else None
+    done(subprocess.run([sys.executable, "scripts/r1_d2.py", what[3:]], stdout=out).returncode)
+if what == "d2_sel":
+    v = line_value("runs/r1/d2/spec.txt", "(D2-GATE)") or ""
+    if not v.startswith("run: yes"):
+        finish(f"not-run (D2-GATE: {v or 'no spec file'})")
+    done(evaluate(CK_B, "runs/r1/d2/sel/plus", {"AUGUR_LOOKAHEAD": "prog:4", "AUGUR_LA_H": v.split("H=")[1].split()[0],
+                                                 "AUGUR_RICH_HEAD": "runs/r1/d2/head.safetensors"}))
 if what == "d1_sel":
     v = line_value("runs/r1/d1/spec.txt", "(D1-GATE)") or ""
     if not v.startswith("run: yes"):

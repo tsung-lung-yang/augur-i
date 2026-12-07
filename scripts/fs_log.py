@@ -48,13 +48,14 @@ class Logger:
         self.env_chunk = env_chunk
         self.basis = None
         self.save_tgt = os.environ.get("AUGUR_FS_SAVE_TGT") == "1"  # LOG-067; unset = unchanged behaviour
+        self.save_rich = os.environ.get("AUGUR_FS_SAVE_RICH") == "1"  # LOG-069 (D2): 4x4-grid features too
         if os.environ.get("AUGUR_SWE_BASIS"):  # W1 (LOG-053); unset = unchanged behaviour
             dev = next(policy.parameters()).device
             self.basis = torch.from_numpy(np.load(os.environ["AUGUR_SWE_BASIS"])).float().to(dev)
         self.reset()
 
     def reset(self):
-        self.z, self.frames, self.err, self.znorm, self.swe, self.tgts = [], [], [], [], [], []
+        self.z, self.frames, self.err, self.znorm, self.swe, self.tgts, self.rich = [], [], [], [], [], [], []
 
     def hook(self, z_hat, images):
         c = len(self.z)
@@ -72,7 +73,12 @@ class Logger:
                 self.err[c - self.h] = self.AF.foresight_error(self.z[c - self.h], tgt).cpu().numpy()
                 self.frames[c - self.h] = None
         else:
-            if self.save_tgt:
+            if self.save_rich:
+                t_, r_ = self.T.frame_both(main)
+                self.rich.append(r_.detach().to(torch.float16).cpu().numpy())
+                if self.save_tgt:
+                    self.tgts.append(t_.detach().to(torch.float16).cpu().numpy())
+            elif self.save_tgt:
                 self.tgts.append(self.T.frame_target(main).detach().to(torch.float16).cpu().numpy())
             if c >= self.h:
                 tgt = self.T.frame_target(main)
@@ -94,6 +100,8 @@ class Logger:
             d["swe"] = np.stack(self.swe)
         if self.save_tgt and self.tgts:
             d["tgt"] = np.stack(self.tgts)
+        if self.save_rich and self.rich:
+            d["rich"] = np.stack(self.rich)
         if isinstance(ret, dict):
             for k in ("done", "success"):
                 v = ret.get(k)

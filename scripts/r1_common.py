@@ -37,3 +37,36 @@ def line_value(path, prefix):
         if l.startswith(prefix):
             return l[len(prefix):].strip()
     return None
+
+
+def d2_indicated(use_d1=True):
+    """LOG-068 rule (automated in LOG-069): the direction-B gate does not pass, G_step >= +3, S3 does not hold, and the
+    S6 prediction is < +3 at 1, 2 and 3 s for the D1 head (use_d1 and runs/r1/d1/spec.txt exists) or else the
+    direction-B head. Returns (bool, reason)."""
+    import json
+    import re
+
+    bg = "runs/eval/bgate/report.txt"
+    if not line_has(bg, "(B-gate)", "pass") or (line_has(bg, "(B-gate)", "passes") and not line_has(bg, "(B-gate)", "does not pass")):
+        return False, "direction-B gate passes or unknown"
+    try:
+        c = json.load(open(R1 / "ceiling.json"))
+    except (OSError, ValueError):
+        return False, "no ceiling"
+    if not c.get("complete"):
+        return False, "ceiling not complete"
+    if c["G_step"] < 3:
+        return False, f"G_step {c['G_step']:+.1f} < +3"
+    sb = "runs/spec/b_report.txt"
+    if line_has(sb, "(S3a)", "holds") and not line_has(sb, "(S3b)", "not shown"):
+        return False, "S3 holds"
+    preds, src = [], "direction-B head"
+    d1 = R1 / "d1" / "spec.txt"
+    if use_d1 and d1.exists():
+        preds = [float(m) for m in re.findall(r"D1 head at \d s: .*predicted gate gain ([+-][\d.]+|nan)", d1.read_text())]
+        src = "D1 head"
+    if not preds:
+        preds, src = [c[f"S6_prog{h}"]["pred"] for h in (1, 2, 3)], "direction-B head"
+    if any(p >= 3 for p in preds):
+        return False, f"S6 of the {src} reaches +3 at some horizon"
+    return True, f"G_step {c['G_step']:+.1f}; S3 not shown; S6 of the {src}: {', '.join(f'{p:+.1f}' for p in preds)}"

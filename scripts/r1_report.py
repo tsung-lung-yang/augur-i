@@ -50,6 +50,7 @@ if d4:
         print(f"(R1-D4 detection) D4 - always-short {dd:+.1f} >= +2: {'holds' if dd >= 2 else 'not shown'} "
               "(the gain needs the detection, not only more replanning)")
 gate("R1-D1 gate", "runs/r1/d1/sel/plus/results.csv", BN1)
+gate("R1-D2 gate", "runs/r1/d2/sel/plus/results.csv", BN1)  # LOG-069
 # LOG-068: whether D2 is indicated (registered before any of its inputs is seen; D2 itself is designed on 2026-12-11)
 import json  # noqa: E402
 import re  # noqa: E402

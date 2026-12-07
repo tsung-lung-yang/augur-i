@@ -1,5 +1,6 @@
 """Round-1 smoke tests (LOG-066, LOG-067), about 30 minutes: each new use on 2 episodes. Writes runs/r1/smoke.txt, one
-line per use: "(smoke-ceil) ok", "(smoke-d3) ok", "(smoke-bd3) ok", "(smoke-d4) ok", "(smoke-d1c) ok" or FAILED.
+line per use: "(smoke-ceil) ok", "(smoke-d3) ok", "(smoke-bd3) ok", "(smoke-d4) ok", "(smoke-d1c) ok",
+"(smoke-d2) ok" (LOG-069) or FAILED.
 A failed use is skipped by its round-1 jobs; the queue moves on. Always exits 0."""
 import glob
 import os
@@ -13,13 +14,21 @@ from r1_common import CK_B, CK_T3, EVAL_ENV, R1, SMOKE
 
 # name: (policy, env, extra eval_plan args, log dir name, key that must be in the first log)
 TESTS = {
-    "ceil": (CK_B, {"AUGUR_LOOKAHEAD": "ceil:4", "AUGUR_CEIL_CALL": "2", "AUGUR_CEIL_K": "1"}, [], "plog", "tgt"),
+    "ceil": (CK_B, {"AUGUR_LOOKAHEAD": "ceil:4", "AUGUR_CEIL_CALL": "2", "AUGUR_CEIL_K": "0"}, [], "plog", "rich"),
     "d3": (CK_B, {"AUGUR_LOOKAHEAD": "prog:2", "AUGUR_LA_H": "30"}, [], "plog", "prog"),
     "bd3": (CK_B, {"AUGUR_LOOKAHEAD": "bdir3:2", "AUGUR_BDIR3_THETA": "0.35"}, [], "plog", "trig"),
     "d4": (CK_T3, {"AUGUR_LOOKAHEAD": "d4:1", "AUGUR_D4_THETA": "0.0"}, ["--n_action_steps", "1"], "plog", "trig"),
-    "d1c": (CK_B, {"AUGUR_FS_SAVE_TGT": "1"}, ["--fs_log"], "fslog", "tgt"),
+    "d1c": (CK_B, {"AUGUR_FS_SAVE_TGT": "1", "AUGUR_FS_SAVE_RICH": "1"}, ["--fs_log"], "fslog", "rich"),
+    "d2": (CK_B, {"AUGUR_LOOKAHEAD": "prog:2", "AUGUR_RICH_HEAD": str(R1 / "smoke" / "d2_head.safetensors")}, [], "plog", "prog"),
 }
 R1.mkdir(parents=True, exist_ok=True)
+(R1 / "smoke").mkdir(parents=True, exist_ok=True)
+import torch  # noqa: E402  (LOG-069: a random head of the right shape for the d2 smoke test; d = 960)
+from safetensors.torch import save_file  # noqa: E402
+
+torch.manual_seed(0)
+_h = torch.nn.Sequential(torch.nn.Linear(16 * 960, 256), torch.nn.GELU(), torch.nn.Linear(256, 1))
+save_file({k: v.contiguous() for k, v in _h.state_dict().items()}, str(R1 / "smoke" / "d2_head.safetensors"))
 lines = []
 for name, (pol, sw, extra, logdir, key) in TESTS.items():
     o = R1 / "smoke" / name

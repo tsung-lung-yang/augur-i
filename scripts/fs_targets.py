@@ -30,6 +30,14 @@ def to256(img_m11):
     return x.clamp(0, 1)
 
 
+def grid_pool(tokens, g):
+    """(B, n, D) row-major sqrt(n) x sqrt(n) grid -> (B, g*g, D) block means (LOG-069)."""
+    b, n, d = tokens.shape
+    s = int(math.isqrt(n))
+    k = s // g
+    return tokens.view(b, g, k, g, k, d).mean((2, 4)).reshape(b, g * g, d)
+
+
 class EmaMerged:
     """Swap merged online-LoRA projection weights for EMA-LoRA ones (t3 targets)."""
 
@@ -105,6 +113,26 @@ class Targets:
         b, n, d = h.shape
         q = self.AF.quadrant_pool(h)  # 16x16 patches -> 2x2 quadrants of 8x8
         return self.AF.t2_target(q)
+
+    @torch.no_grad()
+    def frame_both(self, main_img):
+        """LOG-069 (design D2), t3 only: (target (B, 4, d), rich (B, 16, d)) of the frame from one VLM pass.
+        rich keeps a 4x4 grid of the same token outputs (the target pools them to 2x2 quadrants), layer-normed."""
+        assert self.target == "t3", "rich features are defined for t3 targets only"
+        vwe = self.policy.model.vlm_with_expert
+        with self.ema():
+            emb = vwe.embed_image(main_img)
+            m, fs = self.policy.model, self.fs
+            x = emb.to(next(m.parameters()).dtype) * math.sqrt(fs.hidden)
+            b, n, _ = x.shape
+            att2d = torch.ones(b, n, n, dtype=torch.bool, device=x.device)
+            pos = torch.arange(n, device=x.device)[None].expand(b, -1)
+            with fs.ema_swap(m):
+                outs, _ = vwe.forward(attention_mask=att2d, position_ids=pos, past_key_values=None,
+                                      inputs_embeds=[x, None], use_cache=True)
+            h = outs[0].float()
+        tgt = F.layer_norm(self.AF.quadrant_pool(h), (fs.hidden,))
+        return tgt, F.layer_norm(grid_pool(h, 4), (fs.hidden,))
 
     @torch.no_grad()
     def flow_target(self, prev256, now256):

@@ -43,6 +43,9 @@ At every new action chunk (every n_action_steps env steps), for a TT foresight p
      is the plain policy. Twelve runs (3 calls x 4 candidates) of the same episodes give, per call, the eventual
      outcome of each candidate. Logs: AUGUR_LA_LOGDIR/c<chunk>.npz (prog, succ, fsd, zprog, a0, call, k; from LOG-067
      also tgt, the candidates' outcome targets (B, N, 3, K, d) in float16, so a new progress head can be scored offline).
+     LOG-069 (design D2): with AUGUR_RICH_HEAD=<file>, mode prog scores each outcome with that head applied to the
+     outcome's 4x4-grid features (fs_targets.Targets.frame_both) instead of the model's progress head; the ceiling
+     (mode ceil, candidate run k = 0 only) also logs those features as "rich" (B, N, 3, 16, d) in float16.
      mode d4 (LOG-067, design D4, N = 1, run with n_action_steps 1): the plain policy with per-env action buffers.
      Every env replans every 5 steps (the plain schedule); at those grid steps the 1 s imagination error of the plan
      made 10 steps earlier is computed as fs_log does (foresight_error of z_hat(t - 10) against the target of the
@@ -190,6 +193,9 @@ class Lookahead:
             assert 0 <= self.ceil_k < n and 30 <= policy.config.chunk_size
         if mode == "bdir3":
             self.theta = float(os.environ["AUGUR_BDIR3_THETA"])
+        self.rich_head = None
+        if mode in ("prog", "bdir3") and n > 1 and os.environ.get("AUGUR_RICH_HEAD"):  # LOG-069 (D2)
+            self.rich_head = load_rich_head(os.environ["AUGUR_RICH_HEAD"], next(policy.parameters()).device)
         if mode == "d4":  # LOG-067
             assert n == 1 and int(policy.config.n_action_steps) == 1, "d4 needs d4:1 and --n_action_steps 1"
             self.theta = float(os.environ["AUGUR_D4_THETA"])
@@ -291,8 +297,9 @@ class Lookahead:
         dev = next(self.policy.parameters()).device
         return torch.randn((b, cfg.chunk_size, cfg.max_action_dim), generator=self.gen, device=dev)
 
-    def _targets(self, obs):
-        """Outcome frames through the same observation pipeline as the rollout, then the target."""
+    def _targets(self, obs, both=False):
+        """Outcome frames through the same observation pipeline as the rollout, then the target
+        (both=True: (target, 4x4-grid features), LOG-069)."""
         o = self.E.preprocess_observation(obs)
         b = self.env.num_envs
         for name in ("task_description", "task"):
@@ -307,6 +314,8 @@ class Lookahead:
             o = self.env_pre(o)
         o = self.pre(o)
         images, _ = self.policy.prepare_images(o)
+        if both:
+            return self.T.frame_both(images[0])
         return self.T.frame_target(images[0])
 
     def _env_action(self, a):
@@ -377,9 +386,15 @@ class Lookahead:
                 acts = np.stack([self._env_action(C[k, :, t]) for t in range(self.h)], axis=1)  # (B, h, A)
                 res = env.call("la_rollout", acts)
                 env.call("la_restore")
-                tgt = self._targets(_stack([r[0] for r in res]))
+                if self.rich_head is not None:
+                    tgt, rich = self._targets(_stack([r[0] for r in res]), both=True)
+                else:
+                    tgt = self._targets(_stack([r[0] for r in res]))
                 if pg:
-                    s = -policy_progress(self.policy, tgt.to(z.device))
+                    if self.rich_head is not None:  # LOG-069 (D2)
+                        s = -rich_progress(self.rich_head, rich)
+                    else:
+                        s = -policy_progress(self.policy, tgt.to(z.device))
                     if plog or self.mode == "bdir3":
                         p_raw[:, k] = -s
                         f_raw[:, k] = self.AF.foresight_error(z, tgt.to(z.device)).float().cpu()
@@ -434,12 +449,19 @@ def _ceil_impl(self, batch, b, kwargs):
     S = torch.zeros((b, self.n, M), dtype=torch.bool)
     F = torch.zeros((b, self.n))
     TG = [[None] * M for _ in range(self.n)]
+    RI = [[None] * M for _ in range(self.n)]
+    keep_rich = self.ceil_k == 0 and self.T.target == "t3"  # LOG-069: the candidates are the same in every run
     for k in range(self.n):
         acts = np.stack([self._env_action(C[k, :, t]) for t in range(M * EV)], axis=1)  # (B, 30, A)
         res = env.call("la_rollout_marks", acts, EV)
         env.call("la_restore")
         for m in range(M):
-            tgt = self._targets(_stack([r[m][0] for r in res])).to(z.device)
+            if keep_rich:
+                tgt, rich = self._targets(_stack([r[m][0] for r in res]), both=True)
+                RI[k][m] = rich.detach().to(torch.float16).cpu()
+            else:
+                tgt = self._targets(_stack([r[m][0] for r in res]))
+            tgt = tgt.to(z.device)
             P[:, k, m] = policy_progress(self.policy, tgt)
             TG[k][m] = tgt.detach().to(torch.float16).cpu()
             S[:, k, m] = torch.tensor([r[m][1] for r in res])
@@ -448,7 +470,8 @@ def _ceil_impl(self, batch, b, kwargs):
     self.rlog.append({"call": np.int64(c), "k": np.int64(self.ceil_k), "prog": P.numpy(), "succ": S.numpy(),
                       "fsd": F.numpy(), "zprog": policy_progress(self.policy, z).numpy(),
                       "a0": C[:, :, 0].float().cpu().numpy().transpose(1, 0, 2),
-                      "tgt": torch.stack([torch.stack(TG[k], 1) for k in range(self.n)], 1).numpy()})  # (B, N, M, K, d)
+                      "tgt": torch.stack([torch.stack(TG[k], 1) for k in range(self.n)], 1).numpy(),  # (B, N, M, K, d)
+                      **({"rich": torch.stack([torch.stack(RI[k], 1) for k in range(self.n)], 1).numpy()} if keep_rich else {})})
     return C[self.ceil_k]
 
 
@@ -502,6 +525,23 @@ def _d4_impl(self, batch, b, kwargs):
 
 Lookahead._d4_reset = _d4_reset
 Lookahead._d4 = _d4_impl
+
+
+def load_rich_head(path, device):
+    """LOG-069: Linear(16 d, 256) -> GELU -> Linear(256, 1) from a safetensors file written by r1_d2.py."""
+    from safetensors.torch import load_file
+
+    sd = load_file(path)
+    h = torch.nn.Sequential(torch.nn.Linear(sd["0.weight"].shape[1], 256), torch.nn.GELU(), torch.nn.Linear(256, 1))
+    h.load_state_dict({k: v.float() for k, v in sd.items()})
+    return h.to(device).eval()
+
+
+@torch.no_grad()
+def rich_progress(head, rich):
+    """LOG-069: predicted success value of each outcome from its 4x4-grid features, (B,) on the CPU."""
+    p = next(head.parameters())
+    return torch.sigmoid(head(rich.to(p.device, p.dtype).flatten(1))).squeeze(-1).float().cpu()
 
 
 @torch.no_grad()
