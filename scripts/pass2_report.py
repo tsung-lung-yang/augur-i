@@ -3,12 +3,13 @@
 The 47.7% best-of-4 (LOG-046) came from 44 episodes. Here, for each model, two existing full-dev runs with different
 candidate noise give, on their common episodes (420 at most):
   pass@1 = mean of the two runs' success rates;  pass@2 = share of episodes that at least one run solved.
-Pairs:  T2-TT s0: runs/eval/pilot/t2_tt_s0 (plain dev evaluation) and runs/eval/gate/n1 (fs:1, dedicated generator)
+Pairs:  T2-TT s0: runs/eval/cond/t2_tt_s0 (plain dev evaluation, imagination logged, LOG-010) and runs/eval/gate/n1 (fs:1, dedicated generator)
         T3-TT s0: runs/eval/pilot/t3_tt_s0 and runs/eval/w1/t3_tt_s0 (logged run, LOG-053)
 Registered (LOG-065), per model:
   independence check: if the two runs agree on more than 95% of episodes, the pair is not independent -> not judged;
   (H) pass@2 - pass@1 >= +6 points and the lower end of a paired bootstrap 90% interval > 0 -> headroom confirmed.
 Descriptive: per axis; agreement rate.
+Path fix (2026-12-07, before any pass@2 was seen): the T2 plain dev run is in runs/eval/cond, not runs/eval/pilot.
 """
 import csv
 import os
@@ -18,7 +19,7 @@ import numpy as np
 PLUS = ["Background Textures", "Camera Viewpoints", "Language Instructions", "Light Conditions",
         "Objects Layout", "Robot Initial States", "Sensor Noise"]
 KEY = ("suite", "orig_task", "category", "task_ids_index", "rep")
-PAIRS = {"T2-TT s0": ("runs/eval/pilot/t2_tt_s0/plus/results.csv", "runs/eval/gate/n1/plus/results.csv"),
+PAIRS = {"T2-TT s0": ("runs/eval/cond/t2_tt_s0/plus/results.csv", "runs/eval/gate/n1/plus/results.csv"),
          "T3-TT s0": ("runs/eval/pilot/t3_tt_s0/plus/results.csv", "runs/eval/w1/t3_tt_s0/plus/results.csv")}
 
 
