@@ -31,6 +31,17 @@ At every new action chunk (every n_action_steps env steps), for a TT foresight p
      mode prog (LOG-059, direction B): as fs, but each candidate's 1 s outcome target is read by the policy's own
      progress head (a TT model trained with AUGUR_PROG); the candidate with the LARGEST predicted episode
      phase is executed (score = -progress). A candidate whose lookahead reaches success scores -2 (best).
+     mode prog with AUGUR_LA_H=<steps> (LOG-066, design D3): the lookahead runs H steps (20 = 2 s, 30 = 3 s) of
+     each candidate instead of 10; unset = 10, unchanged behaviour.
+     mode bdir3 (LOG-066, design "B + direction 3"): as prog, but the progress choice is used only at calls whose
+     direction-3 signal (mean over the N candidates of the 1 s foresight error, the "fsd" of the plog) is at least
+     AUGUR_BDIR3_THETA; at the other calls candidate 0 (a plain policy draw) is executed. plog also records "trig".
+     mode ceil (LOG-066, per-step ceiling): AUGUR_CEIL_CALL=c, AUGUR_CEIL_K=k. At every call N noises are drawn (so
+     the generator stays in step) and candidate 0 is executed, except at call c, where all N candidates are built,
+     each is run open loop for 30 steps with outcome frames at 10, 20 and 30 steps (1, 2, 3 s; progress head,
+     success so far, and the 1 s foresight error are logged), and candidate k is executed. The rest of the episode
+     is the plain policy. Twelve runs (3 calls x 4 candidates) of the same episodes give, per call, the eventual
+     outcome of each candidate. Logs: AUGUR_LA_LOGDIR/c<chunk>.npz (prog, succ, fsd, zprog, a0, call, k).
   3. The chosen chunk enters the action queue as usual (its first n_action_steps are executed).
 The executed course of an episode is the real one: lookahead steps use the raw LIBERO env
 (no LeRobot step, no auto-reset) and every sub-env is restored before the real step.
@@ -104,12 +115,31 @@ def _la_rollout(self, all_actions):
     return self._format_raw_obs(raw), bool(succ)
 
 
+def _la_rollout_marks(self, all_actions, every):
+    """LOG-066: (B, M*every, A); returns [(obs, success so far)] at every `every` steps (M entries). Stepping stops at
+    success or at an exception; the later marks then repeat the last observation."""
+    out, raw, succ, stop = [], None, False, False
+    for i, a in enumerate(all_actions[self._la_idx]):
+        if not stop:
+            try:
+                raw, _, _, _ = self._env.step(np.asarray(a, dtype=np.float64))
+            except Exception:  # noqa: BLE001
+                stop = True
+            if not stop and self._env.check_success():
+                succ, stop = True, True
+        if (i + 1) % every == 0:
+            r = raw if raw is not None else self._env.env._get_observations()
+            out.append((self._format_raw_obs(r), bool(succ)))
+    return out
+
+
 def attach(env, idx):
     """Give one LeRobot LiberoEnv (sub-env number idx of its batch) the three lookahead methods."""
     env._la_idx = idx
     env.la_save = types.MethodType(_la_save, env)
     env.la_restore = types.MethodType(_la_restore, env)
     env.la_rollout = types.MethodType(_la_rollout, env)
+    env.la_rollout_marks = types.MethodType(_la_rollout_marks, env)
     return env
 
 
@@ -142,9 +172,17 @@ class Lookahead:
         import fs_targets
 
         self.E, self.AF, self.policy, self.mode, self.n = E, AF, policy, mode, n
-        self.T = fs_targets.Targets(policy, ckpt_dir) if mode in ("fs", "sk", "rlog", "prog") and n > 1 else None
-        if mode == "prog" and n > 1:
-            assert getattr(policy.model.augur, "prog", False), "prog lookahead needs a model trained with AUGUR_PROG"
+        self.T = fs_targets.Targets(policy, ckpt_dir) if mode in ("fs", "sk", "rlog", "prog", "ceil", "bdir3") and n > 1 else None
+        if mode in ("prog", "ceil", "bdir3") and n > 1:
+            assert getattr(policy.model.augur, "prog", False), f"{mode} lookahead needs a model trained with AUGUR_PROG"
+        self.h = int(os.environ.get("AUGUR_LA_H", str(H_LA))) if mode in ("prog", "bdir3") else H_LA  # LOG-066 (D3)
+        assert self.h >= 1 and self.h <= policy.config.chunk_size, f"AUGUR_LA_H={self.h}"
+        self.ncall = 0
+        if mode == "ceil":
+            self.ceil_c, self.ceil_k = int(os.environ["AUGUR_CEIL_CALL"]), int(os.environ["AUGUR_CEIL_K"])
+            assert 0 <= self.ceil_k < n and 30 <= policy.config.chunk_size
+        if mode == "bdir3":
+            self.theta = float(os.environ["AUGUR_BDIR3_THETA"])
 
         self.basis = None
         self.rulers, self.rlog, self.rk = [], [], None
@@ -167,7 +205,7 @@ class Lookahead:
         self.env = self.pre = self.post = self.env_pre = self.env_post = None
         self.gen = None
         self.z = None
-        self.stats = {"calls": 0, "succ_pick": 0}
+        self.stats = {"calls": 0, "succ_pick": 0, "trig": 0}
         self._orig_chunk = policy._get_action_chunk
         policy._get_action_chunk = self.chunk
         AF.ZHAT_HOOK = self.hook
@@ -185,16 +223,28 @@ class Lookahead:
             self.gen = torch.Generator(device=dev).manual_seed(SEED)
             self.pgen = torch.Generator().manual_seed(SEED + 101)
             self.rlog = []
+            self.ncall = 0
             out = orig(*a, **k)
-            if self.mode == "prog" and self.rlog and os.environ.get("AUGUR_LA_LOGDIR"):  # LOG-062 diagnostics
+            if self.mode in ("prog", "bdir3") and self.rlog and os.environ.get("AUGUR_LA_LOGDIR"):  # LOG-062 diagnostics
                 import __main__
 
                 c = getattr(__main__, "ENV_CHUNK", {}).get(id(self.env), -1)
                 d = os.environ["AUGUR_LA_LOGDIR"]
                 os.makedirs(d, exist_ok=True)
+                extra = {"trig": np.stack([x[5] for x in self.rlog])} if self.mode == "bdir3" else {}
                 np.savez(f"{d}/c{c:04d}.npz", prog=np.stack([x[0] for x in self.rlog]),
                          succ=np.stack([x[1] for x in self.rlog]), pick=np.stack([x[2] for x in self.rlog]),
-                         zprog=np.stack([x[3] for x in self.rlog]), fsd=np.stack([x[4] for x in self.rlog]))
+                         zprog=np.stack([x[3] for x in self.rlog]), fsd=np.stack([x[4] for x in self.rlog]), **extra)
+            if self.mode == "ceil" and os.environ.get("AUGUR_LA_LOGDIR"):  # LOG-066 per-step ceiling
+                import __main__
+
+                c = getattr(__main__, "ENV_CHUNK", {}).get(id(self.env), -1)
+                d = os.environ["AUGUR_LA_LOGDIR"]
+                os.makedirs(d, exist_ok=True)
+                if self.rlog:
+                    np.savez(f"{d}/c{c:04d}.npz", ncall=self.ncall, **{q: np.stack([x[q] for x in self.rlog]) for q in self.rlog[0]})
+                else:  # the probe call was never reached: every env of the chunk ended before it
+                    np.savez(f"{d}/c{c:04d}.npz", ncall=self.ncall, missing=True)
             if self.mode == "rlog" and self.rlog and os.environ.get("AUGUR_LA_LOGDIR"):
                 import __main__
 
@@ -244,6 +294,8 @@ class Lookahead:
     @torch.no_grad()
     def chunk(self, batch, noise=None, **kwargs):
         b = batch["observation.state"].shape[0]
+        if self.mode == "ceil" and self.n > 1:
+            return self._ceil(batch, b, kwargs)
         cands, z = [], None
         for _ in range(self.n):
             self.z = None
@@ -289,19 +341,20 @@ class Lookahead:
             env = self.env
             env.call("la_save")
             score = torch.full((b, self.n), float("inf"))
-            plog = self.mode == "prog" and bool(os.environ.get("AUGUR_LA_LOGDIR"))
-            if plog:  # LOG-062: raw progress, success, imagination progress and disagreement per candidate
+            pg = self.mode in ("prog", "bdir3")
+            plog = pg and bool(os.environ.get("AUGUR_LA_LOGDIR"))
+            if plog or self.mode == "bdir3":  # LOG-062: raw progress, success, imagination progress and disagreement
                 p_raw = torch.zeros((b, self.n))
                 f_raw = torch.zeros((b, self.n))
                 s_all = torch.zeros((b, self.n), dtype=torch.bool)
             for k in range(self.n):
-                acts = np.stack([self._env_action(C[k, :, t]) for t in range(H_LA)], axis=1)  # (B, H_LA, A)
+                acts = np.stack([self._env_action(C[k, :, t]) for t in range(self.h)], axis=1)  # (B, h, A)
                 res = env.call("la_rollout", acts)
                 env.call("la_restore")
                 tgt = self._targets(_stack([r[0] for r in res]))
-                if self.mode == "prog":
+                if pg:
                     s = -policy_progress(self.policy, tgt.to(z.device))
-                    if plog:
+                    if plog or self.mode == "bdir3":
                         p_raw[:, k] = -s
                         f_raw[:, k] = self.AF.foresight_error(z, tgt.to(z.device)).float().cpu()
                 elif self.mode == "sk":
@@ -313,16 +366,64 @@ class Lookahead:
                 else:
                     s = self.AF.foresight_error(z, tgt.to(z.device)).float().cpu()
                 succ = torch.tensor([r[1] for r in res])
-                if self.mode == "prog" and plog:
+                if plog or self.mode == "bdir3":
                     s_all[:, k] = succ
-                s[succ] = -2.0 if self.mode == "prog" else -1.0
+                s[succ] = -2.0 if pg else -1.0
                 self.stats["succ_pick"] += int(succ.sum())
                 score[:, k] = s
             pick = score.argmin(1)
-            if self.mode == "prog" and plog:
+            trig = None
+            if self.mode == "bdir3":  # LOG-066: choose only where the direction-3 signal is high
+                trig = f_raw.mean(1) >= self.theta
+                pick = torch.where(trig, pick, torch.zeros_like(pick))
+                self.stats["trig"] += int(trig.sum())
+            if plog:
                 zp = policy_progress(self.policy, z)
-                self.rlog.append((p_raw.numpy(), s_all.numpy(), pick.numpy(), zp.numpy(), f_raw.numpy()))
+                rec = (p_raw.numpy(), s_all.numpy(), pick.numpy(), zp.numpy(), f_raw.numpy())
+                self.rlog.append(rec + ((trig.numpy(),) if trig is not None else ()))
         return C[pick.to(C.device), torch.arange(b, device=C.device)]
+
+
+@torch.no_grad()
+def _ceil_impl(self, batch, b, kwargs):
+    """LOG-066 per-step ceiling (mode ceil): see the module docstring."""
+    noises = [self._noise(b) for _ in range(self.n)]
+    c = self.ncall
+    self.ncall += 1
+    if c != self.ceil_c:
+        self.z = None
+        return self._orig_chunk(batch, noises[0], **kwargs)
+    cands, z = [], None
+    for k in range(self.n):
+        self.z = None
+        cands.append(self._orig_chunk(batch, noises[k], **kwargs))
+        z = self.z if z is None else z
+    assert z is not None, "no imagined future captured: is this a TT foresight policy?"
+    C = torch.stack(cands)  # (N, B, T, A)
+    self.stats["calls"] += 1
+    env = self.env
+    env.call("la_save")
+    M, EV = 3, 10
+    P = torch.zeros((b, self.n, M))
+    S = torch.zeros((b, self.n, M), dtype=torch.bool)
+    F = torch.zeros((b, self.n))
+    for k in range(self.n):
+        acts = np.stack([self._env_action(C[k, :, t]) for t in range(M * EV)], axis=1)  # (B, 30, A)
+        res = env.call("la_rollout_marks", acts, EV)
+        env.call("la_restore")
+        for m in range(M):
+            tgt = self._targets(_stack([r[m][0] for r in res])).to(z.device)
+            P[:, k, m] = policy_progress(self.policy, tgt)
+            S[:, k, m] = torch.tensor([r[m][1] for r in res])
+            if m == 0:
+                F[:, k] = self.AF.foresight_error(z, tgt).float().cpu()
+    self.rlog.append({"call": np.int64(c), "k": np.int64(self.ceil_k), "prog": P.numpy(), "succ": S.numpy(),
+                      "fsd": F.numpy(), "zprog": policy_progress(self.policy, z).numpy(),
+                      "a0": C[:, :, 0].float().cpu().numpy().transpose(1, 0, 2)})
+    return C[self.ceil_k]
+
+
+Lookahead._ceil = _ceil_impl
 
 
 @torch.no_grad()
@@ -343,10 +444,10 @@ def install(E, policy, ckpt_dir):
     spec = os.environ["AUGUR_LOOKAHEAD"]
     mode, n = spec.split(":")
     n = int(n)
-    assert mode in ("fs", "med", "sk", "rlog", "prog") and n >= 1, \
-        f"AUGUR_LOOKAHEAD={spec}: use fs:<N>, med:<N>, sk:<N>, rlog:<N> or prog:<N>"
+    assert mode in ("fs", "med", "sk", "rlog", "prog", "ceil", "bdir3") and n >= 1, \
+        f"AUGUR_LOOKAHEAD={spec}: use fs:<N>, med:<N>, sk:<N>, rlog:<N>, prog:<N>, ceil:<N> or bdir3:<N>"
     if getattr(policy.model, "augur", None) is None or policy.model.augur.mode != "tt":
         assert mode == "med" or n == 1, "fs/sk lookahead needs a TT foresight policy"
     la = Lookahead(E, policy, ckpt_dir, mode, n)
-    print(f"[lookahead] mode {mode}, N {n}, horizon {H_LA} steps, seed {SEED}", flush=True)
+    print(f"[lookahead] mode {mode}, N {n}, horizon {la.h} steps, seed {SEED}", flush=True)
     return la

@@ -60,6 +60,7 @@ ITEMS = {  # name: (mode, seed, switches)
     "d_twopath_rand_t3tt_s0": ("tt", 0, {"AUGUR_TWOPATH": "1.0", "AUGUR_TWOPATH_BASIS": "random:10:20261205"}),
     "m_invar_sg_t3tr_s0": ("tr", 0, {"AUGUR_INVAR": "1.0", "AUGUR_INVAR_DETACH": "1"}),
     "b_prog_t3tt_s0": ("tt", 0, {"AUGUR_PROG": "10"}),
+    "b_prog_t3tt_s1": ("tt", 1, {"AUGUR_PROG": "10"}),  # LOG-066: second seed, only if the direction-B gate passes
     "pathb_zpert_t3tt_s0": ("tt", 0, {"AUGUR_ZPERT_BASIS": BASIS, "AUGUR_ZPERT_SIZE": None}),
     "m_invarrc_t3tr_s1": ("tr", 1, {"AUGUR_INVAR": "1.0", "AUGUR_INVAR_VIEW": "randconv"}),  # LOG-053 rule
     "m_invar_t3tr_s2": ("tr", 2, {"AUGUR_INVAR": "1.0"}),
