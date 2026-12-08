@@ -1,6 +1,7 @@
 """Round-1 job runner (LOG-066, LOG-067):
   python scripts/r1_run.py b1_train | b1_n1 | b1_sel | bd3_sel | d3_sel | d4_never | d4_sel | d4_ctrl
                            | d1_collect | d1_train | d1_spec | d1_sel | d2_train | d2_spec | d2_sel (LOG-069)
+                           | r_med | r_h1 | r_n2 | r_n8 (LOG-070: R1-R4 on the direction-B gate model)
 Runs only if runs/r1/choice.txt (r1_decide.py) and, for a new use, runs/r1/smoke.txt allow it; writes
 runs/r1/<what>.done ("ok", "failed ..." or "not-run (...)") and always exits 0, so the queue moves on. A failed
 evaluation is retried once at half the batch (partial output moved aside)."""
@@ -10,7 +11,8 @@ import sys
 import time
 from pathlib import Path
 
-from r1_common import CHOICE, CK_B, CK_B1, CK_T3, EVAL_ENV, R1, SMOKE, d2_indicated, line_has, line_value, load
+from r1_common import (CHOICE, CK_B, CK_B1, CK_T3, EVAL_ENV, R1, R_RUNS, RDIR, SMOKE, d2_indicated, line_has,
+                       line_value, load)
 
 what = sys.argv[1]
 R1.mkdir(parents=True, exist_ok=True)
@@ -63,6 +65,10 @@ if what.startswith("b1_"):
     if not os.path.exists(f"{CK_B1}/model.safetensors"):
         finish("not-run (no seed-1 checkpoint)")
     done(evaluate(CK_B1, f"runs/r1/b1/{what[3:]}/plus", {"AUGUR_LOOKAHEAD": "fs:1" if what == "b1_n1" else "prog:4"}))
+if what.startswith("r_"):  # LOG-070
+    need("(R1-RCHECK)", "r" if what in ("r_h1", "r_n8") else None)
+    sw, bsz = R_RUNS[what[2:]]
+    done(evaluate(CK_B, str(RDIR / what[2:] / "plus"), sw, batch=bsz))
 if what == "bd3_sel":
     v = need("(R1-BD3)", "bd3")
     done(evaluate(CK_B, "runs/r1/bd3/sel/plus", {"AUGUR_LOOKAHEAD": "bdir3:4", "AUGUR_BDIR3_THETA": v.split("theta=")[1].split()[0]}))

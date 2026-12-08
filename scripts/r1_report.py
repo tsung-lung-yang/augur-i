@@ -31,6 +31,11 @@ BN1 = "runs/eval/bgate/n1/plus/results.csv"
 c1 = gate("R1-BCONF gate", "runs/r1/b1/sel/plus/results.csv", "runs/r1/b1/n1/plus/results.csv")
 b0 = line_has("runs/eval/bgate/report.txt", "(B-gate)", "passes") and not line_has("runs/eval/bgate/report.txt", "(B-gate)", "does not pass")
 print(f"(REASONING) direction B confirmed (seed 0 and seed 1 pass): {'yes' if (b0 and c1) else 'no'}")
+# LOG-070: R1-R4 (LOG-022) on the direction-B gate model, run only if seeds 0 and 1 pass
+from r1_common import r_checks  # noqa: E402
+
+for _l in r_checks()[1]:
+    print(_l)
 gate("R1-D3 gate", "runs/r1/d3/sel/plus/results.csv", BN1)
 gate("R1-BD3 gate", "runs/r1/bd3/sel/plus/results.csv", BN1)
 # LOG-067

@@ -1,6 +1,6 @@
 """Round-1 smoke tests (LOG-066, LOG-067), about 30 minutes: each new use on 2 episodes. Writes runs/r1/smoke.txt, one
 line per use: "(smoke-ceil) ok", "(smoke-d3) ok", "(smoke-bd3) ok", "(smoke-d4) ok", "(smoke-d1c) ok",
-"(smoke-d2) ok" (LOG-069) or FAILED.
+"(smoke-d2) ok" (LOG-069), "(smoke-r) ok" (LOG-070) or FAILED.
 A failed use is skipped by its round-1 jobs; the queue moves on. Always exits 0."""
 import glob
 import os
@@ -20,6 +20,7 @@ TESTS = {
     "d4": (CK_T3, {"AUGUR_LOOKAHEAD": "d4:1", "AUGUR_D4_THETA": "0.0"}, ["--n_action_steps", "1"], "plog", "trig"),
     "d1c": (CK_B, {"AUGUR_FS_SAVE_TGT": "1", "AUGUR_FS_SAVE_RICH": "1"}, ["--fs_log"], "fslog", "rich"),
     "d2": (CK_B, {"AUGUR_LOOKAHEAD": "prog:2", "AUGUR_RICH_HEAD": str(R1 / "smoke" / "d2_head.safetensors")}, [], "plog", "prog"),
+    "r": (CK_B, {"AUGUR_LOOKAHEAD": "prog:8", "AUGUR_LA_H": "1"}, [], "plog", "prog"),  # LOG-070 (R1 N = 8, R3 H = 1)
 }
 R1.mkdir(parents=True, exist_ok=True)
 (R1 / "smoke").mkdir(parents=True, exist_ok=True)
