@@ -77,13 +77,13 @@ for m in ("t3_tr", "t3_tt", "m_invar", "d1_gate"):
     conc = (max(halves) >= 3 and min(halves) <= 0)
     print(f"  (DX-3) dev gain in the two halves {halves[0]:+.1f}, {halves[1]:+.1f}: " +
           ("concentrated in one half (sign of fitting the dev episodes)" if conc else "consistent across halves"))
-# (DX-4) evaluation code: T0 seed 0 on held-out re-run with the current code
-a, b = load("runs/eval/main/t0_s0/plus/results.csv"), load("runs/eval/main_rerun/t0_s0/plus/results.csv")
+# (DX-4) evaluation code: T0 seed 2 on held-out re-run with the current code (LOG-077: only seed 2's checkpoint is kept)
+a, b = load("runs/eval/main/t0_s2/plus/results.csv"), load("runs/eval/main_rerun/t0_s2/plus/results.csv")
 if a is None or b is None:
     print("(DX-4) not complete")
 else:
     k = sorted(set(a) & set(b))
     agree = 100 * np.mean([a[i] == b[i] for i in k])
     ok = abs(plus(b) - plus(a)) <= 3 and agree >= 90
-    print(f"(DX-4) T0 s0 held-out: original {plus(a):.1f}, re-run {plus(b):.1f}; same outcome on {agree:.1f}% of {len(k)} episodes; "
+    print(f"(DX-4) T0 s2 held-out: original {plus(a):.1f}, re-run {plus(b):.1f}; same outcome on {agree:.1f}% of {len(k)} episodes; "
           f"|diff| <= 3 and agreement >= 90% -> {'code stable' if ok else 'the evaluation code changed the result'}")
