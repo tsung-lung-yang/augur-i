@@ -23,6 +23,10 @@ ref = {"T3-TR": np.mean([plus(f"t3_tr_s{s}") for s in range(3)]), "T3-TT": np.me
 print(f"held-out Plus mean: T0 {t0:.1f} (seeds {', '.join(f'{v:.1f}' for v in T0)}); T3-TR {ref['T3-TR']:.1f}; T3-TT {ref['T3-TT']:.1f}")
 for tag, base, ctrl in (("HO-m", "m_invar_t3tr", "T3-TR"), ("HO-d", "d1_gate_t3tt", "T3-TT")):
     v = [plus(f"{base}_s{s}") for s in range(2)]
+    if v[0] is not None and v[1] is None:  # LOG-078: seed 1 on held-out is deferred
+        print(f"({tag}) {base}: not judged (seed 1 deferred, LOG-078). Descriptive, one seed: seed 0 {v[0]:.1f}, "
+              f"vs T0 {v[0] - t0:+.1f}; vs {ctrl} {v[0] - ref[ctrl]:+.1f}")
+        continue
     if None in v:
         print(f"({tag}) {base}: not complete ({v})")
         continue

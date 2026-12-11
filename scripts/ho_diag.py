@@ -37,6 +37,9 @@ def runs(m, which):
     else:
         ps = [f"runs/eval/main/{HO_NAME[m].format(s)}/plus/results.csv" for s in HO[m]]
     ds = [load(p) for p in ps]
+    if which == "ho" and m in ("m_invar", "d1_gate"):  # LOG-078: seed 1 deferred; use the seeds that exist
+        ds = [d for d in ds if d is not None]
+        return ds or None
     return None if any(d is None for d in ds) else ds
 
 
