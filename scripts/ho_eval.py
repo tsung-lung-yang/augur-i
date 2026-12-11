@@ -1,7 +1,7 @@
 """Held-out evaluation of a dev-selected method (LOG-073): the newest checkpoint of runs/train/*/NAME on the LIBERO-Plus
 held-out split (env/eval_plan_plus.csv phase main, 588 episodes), with the same script and settings as the dev
 evaluations of batch 3 (eval_plan.py, batch 8) -> runs/eval/main/NAME/plus. LIBERO-PRO is not run (at the floor, 0-0.4%).
-  python scripts/ho_eval.py NAME"""
+  python scripts/ho_eval.py NAME [OUT]   (LOG-075: OUT for a re-run that must not overwrite the main matrix)"""
 import glob
 import os
 import subprocess
@@ -14,7 +14,7 @@ num = [c for c in allc if c.split("/")[-2].isdigit()]  # LOG-074: skip "last" (a
 cks = sorted(num, key=lambda c: int(c.split("/")[-2])) or [c for c in allc if c.split("/")[-2] == "last"]
 if not cks:
     sys.exit(f"no checkpoint for {name}")
-out = f"runs/eval/main/{name}/plus"
+out = sys.argv[2] if len(sys.argv) > 2 else f"runs/eval/main/{name}/plus"
 if os.path.exists(f"{out}/results.csv"):
     print(f"{out}: exists")
     sys.exit(0)
