@@ -9,8 +9,9 @@ import sys
 import time
 
 name = sys.argv[1]
-cks = sorted(glob.glob(f"runs/train/*/{name}/checkpoints/*/pretrained_model"), key=lambda p: int(p.split("/")[-2]))
-cks = [c for c in cks if os.path.exists(f"{c}/model.safetensors")]
+allc = [c for c in glob.glob(f"runs/train/*/{name}/checkpoints/*/pretrained_model") if os.path.exists(f"{c}/model.safetensors")]
+num = [c for c in allc if c.split("/")[-2].isdigit()]  # LOG-074: skip "last" (a copy or link of the newest step)
+cks = sorted(num, key=lambda c: int(c.split("/")[-2])) or [c for c in allc if c.split("/")[-2] == "last"]
 if not cks:
     sys.exit(f"no checkpoint for {name}")
 out = f"runs/eval/main/{name}/plus"
