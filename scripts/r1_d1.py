@@ -5,6 +5,8 @@
                                   prog_head) and runs/r1/d1/train.txt (D1-S2)
   python scripts/r1_d1.py spec    offline S6 of the new head on the ceiling's logged candidate targets -> stdout (D1-S6,
                                   D1-GATE)
+  python scripts/r1_d1.py spec_long   LOG-071: the same on the 5 s ceiling (runs/r1/ceil5, 88 fresh episodes), horizons
+                                  1..5 s -> stdout (D1L-S6, D1L-GATE)
 Label of the frame seen at env step t of an episode that ends at T (success time, or the step limit):
   y = success x 0.99^(T - t); calls after the end are dropped. Loss: BCE on y; Adam (lr 1e-3, weight decay 1e-4),
   4,000 steps of 512, from scratch, same shape as the B head (Linear(K d, 256), GELU, Linear(256, 1)).
@@ -145,7 +147,8 @@ def train():
     print("\n".join(lines))
 
 
-def spec():
+def spec(cdir="ceil", hs=(1, 2, 3), tag="D1"):
+    """tag D1: LOG-067 (first ceiling, 1-3 s). tag D1L: LOG-071 (ceil5: 88 fresh episodes, 1-5 s)."""
     import torch
     from safetensors.torch import load_file
 
@@ -157,10 +160,10 @@ def spec():
     runs = {}
     for c in CALLS:
         for k in range(4):
-            d = R1 / "ceil" / f"c{c}_k{k}" / "plus"
+            d = R1 / cdir / f"c{c}_k{k}" / "plus"
             if not (d / "results.csv").exists():
-                print("(D1-S6) the ceiling is not complete")
-                print("(D1-GATE) run: no (no ceiling)")
+                print(f"({tag}-S6) the ceiling is not complete")
+                print(f"({tag}-GATE) run: no (no ceiling)")
                 return
             res = {}
             logs = {}
@@ -175,20 +178,20 @@ def spec():
                 lg = logs.get((r["suite"], int(r["chunk"])))
                 if lg is not None:
                     s = int(r["slot"])
-                    tg = torch.from_numpy(lg["tgt"][0][s].astype(np.float32))  # (4, 3, K, d)
+                    tg = torch.from_numpy(lg["tgt"][0][s].astype(np.float32))  # (4, M, K, d)
                     with torch.no_grad():
-                        p = torch.sigmoid(h(tg.flatten(2))).squeeze(-1).numpy()  # (4, 3)
+                        p = torch.sigmoid(h(tg.flatten(2))).squeeze(-1).numpy()  # (4, M)
                     cand = {"prog": p, "succ": lg["succ"][0][s]}
                 res[tuple(r[q] for q in KEY)] = (int(r["success"]), cand)
             runs[(c, k)] = res
     eps = sorted(set.intersection(*[set(v) for v in runs.values()]))
-    G, Gh = [], {1: [], 2: [], 3: []}
+    G, Gh = [], {hh: [] for hh in hs}
     for e in eps:
         for c in CALLS:
             y = np.array([runs[(c, k)][e][0] for k in range(4)], float)
             G.append(y.max() - y.mean())
             cand = runs[(c, 0)][e][1]
-            for hh in (1, 2, 3):
+            for hh in hs:
                 if cand is None:
                     Gh[hh].append(0.0)
                 else:
@@ -197,13 +200,14 @@ def spec():
     g = 100 * np.mean(G)
     preds = {hh: (100 * np.mean(Gh[hh]) / g) * HEADROOM if g > 0 else float("nan") for hh in Gh}
     best = max(preds, key=lambda x: preds[x] if preds[x] == preds[x] else -1e9)
-    for hh in (1, 2, 3):
+    print(f"  {tag}: {len(eps)} episodes x {len(CALLS)} calls; perfect single-call gain G_step {g:+.1f}")
+    for hh in hs:
         print(f"  D1 head at {hh} s: single-call gain {100 * np.mean(Gh[hh]):+.1f}; predicted gate gain {preds[hh]:+.1f}")
     ok6 = preds[best] >= 3
-    print(f"(D1-S6) best horizon {best} s (H={10 * best}): predicted gate gain {preds[best]:+.1f} >= +3: {'holds' if ok6 else 'not shown'}")
+    print(f"({tag}-S6) best horizon {best} s (H={10 * best}): predicted gate gain {preds[best]:+.1f} >= +3: {'holds' if ok6 else 'not shown'}")
     s2 = (D / "train.txt").exists() and "holds" in [l for l in (D / "train.txt").read_text().splitlines() if l.startswith("(D1-S2)")][0]
-    print(f"(D1-GATE) run: yes H={10 * best}" if (ok6 and s2) else f"(D1-GATE) run: no (D1-S2 {'holds' if s2 else 'not shown'}, D1-S6 {'holds' if ok6 else 'not shown'})")
+    print(f"({tag}-GATE) run: yes H={10 * best}" if (ok6 and s2) else f"({tag}-GATE) run: no (D1-S2 {'holds' if s2 else 'not shown'}, D1-S6 {'holds' if ok6 else 'not shown'})")
 
 
 if __name__ == "__main__":
-    {"plan": plan, "train": train, "spec": spec}[sys.argv[1]]()
+    {"plan": plan, "train": train, "spec": spec, "spec_long": lambda: spec("ceil5", (1, 2, 3, 4, 5), "D1L")}[sys.argv[1]]()

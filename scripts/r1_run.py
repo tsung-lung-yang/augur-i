@@ -2,6 +2,7 @@
   python scripts/r1_run.py b1_train | b1_n1 | b1_sel | bd3_sel | d3_sel | d4_never | d4_sel | d4_ctrl
                            | d1_collect | d1_train | d1_spec | d1_sel | d2_train | d2_spec | d2_sel (LOG-069)
                            | r_med | r_h1 | r_n2 | r_n8 (LOG-070: R1-R4 on the direction-B gate model)
+                           | d1l_spec | d1l_sel | p1_train | p1_n1 | p_mask0 | p_mask1 (LOG-071)
 Runs only if runs/r1/choice.txt (r1_decide.py) and, for a new use, runs/r1/smoke.txt allow it; writes
 runs/r1/<what>.done ("ok", "failed ..." or "not-run (...)") and always exits 0, so the queue moves on. A failed
 evaluation is retried once at half the batch (partial output moved aside)."""
@@ -55,6 +56,9 @@ def need(prefix, smoke=None):
 
 def done(rc):
     finish("ok" if rc == 0 else f"failed rc={rc}")
+
+
+MASK_ENV = {"AUGUR_TT_OFF": "1"}  # LOG-071: the switch of the earlier 'TT masked' evaluation
 
 
 if what.startswith("b1_"):
@@ -128,6 +132,30 @@ if what == "d2_sel":
         finish(f"not-run (D2-GATE: {v or 'no spec file'})")
     done(evaluate(CK_B, "runs/r1/d2/sel/plus", {"AUGUR_LOOKAHEAD": "prog:4", "AUGUR_LA_H": v.split("H=")[1].split()[0],
                                                  "AUGUR_RICH_HEAD": "runs/r1/d2/head.safetensors"}))
+if what == "d1l_spec":  # LOG-071
+    if not os.path.exists("runs/r1/d1/ckpt/augur.safetensors"):
+        finish("not-run (no D1 head)")
+    if not line_has("runs/r1/ceil5/done.txt", "ok", ""):
+        finish("not-run (the 5 s ceiling is not complete)")
+    os.makedirs("runs/r1/d1l", exist_ok=True)
+    done(subprocess.run([sys.executable, "scripts/r1_d1.py", "spec_long"], stdout=open("runs/r1/d1l/spec.txt", "w")).returncode)
+if what == "d1l_sel":  # LOG-071
+    v = line_value("runs/r1/d1l/spec.txt", "(D1L-GATE)") or ""
+    if not v.startswith("run: yes"):
+        finish(f"not-run (D1L-GATE: {v or 'no spec file'})")
+    done(evaluate("runs/r1/d1/ckpt", "runs/r1/d1l/sel/plus", {"AUGUR_LOOKAHEAD": "prog:4", "AUGUR_LA_H": v.split("H=")[1].split()[0]}))
+if what == "p1_train":  # LOG-071: the progress model's second seed, run unconditionally
+    rc = subprocess.run([sys.executable, "scripts/batch3.py", "--item", "b_prog_t3tt_s1", "--train_only"]).returncode
+    done(0 if rc == 0 and os.path.exists(f"{CK_B1}/model.safetensors") else (rc or 1))
+if what == "p1_n1":  # LOG-071
+    if not os.path.exists(f"{CK_B1}/model.safetensors"):
+        finish("not-run (no seed-1 checkpoint)")
+    done(evaluate(CK_B1, "runs/r1/p1/n1/plus", {"AUGUR_LOOKAHEAD": "fs:1"}))
+if what in ("p_mask0", "p_mask1"):  # LOG-071: the progress model with its imagination masked at test time
+    pol = CK_B if what == "p_mask0" else CK_B1
+    if not os.path.exists(f"{pol}/model.safetensors"):
+        finish("not-run (no checkpoint)")
+    done(evaluate(pol, f"runs/r1/p/mask{what[-1]}/plus", dict(MASK_ENV, AUGUR_LOOKAHEAD="fs:1")))
 if what == "d1_sel":
     v = line_value("runs/r1/d1/spec.txt", "(D1-GATE)") or ""
     if not v.startswith("run: yes"):

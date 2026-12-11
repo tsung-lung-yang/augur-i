@@ -56,6 +56,24 @@ if d4:
               "(the gain needs the detection, not only more replanning)")
 gate("R1-D1 gate", "runs/r1/d1/sel/plus/results.csv", BN1)
 gate("R1-D2 gate", "runs/r1/d2/sel/plus/results.csv", BN1)  # LOG-069
+gate("R1-D1L gate", "runs/r1/d1l/sel/plus/results.csv", BN1)  # LOG-071: D1 head, longer lookahead
+
+
+def _rate(p):  # LOG-071
+    d = load(p)
+    return 100.0 * sum(d.values()) / len(d) if d else None
+
+
+T3TT = 26.4  # T3-TT s0 dev success (LOG-064 S5 reference)
+p0, p1 = _rate(BN1), _rate("runs/r1/p1/n1/plus/results.csv")
+print("(P1) not complete" if p1 is None else
+      f"(P1) progress model seed 1 n1 {p1:.1f} >= T3-TT s0 + 2 ({T3TT + 2:.1f}): {'holds' if p1 >= T3TT + 2 else 'not shown'}"
+      f"; seed 0 {p0:.1f}; mean {(p0 + p1) / 2:.1f}")
+for s_, on, msk in (("0", BN1, "runs/r1/p/mask0/plus/results.csv"), ("1", "runs/r1/p1/n1/plus/results.csv", "runs/r1/p/mask1/plus/results.csv")):
+    a_, m_ = _rate(on), _rate(msk)
+    print(f"(P-MASK{s_}) not complete" if a_ is None or m_ is None else
+          f"(P-MASK{s_}) progress model seed {s_}: masked {m_:.1f} - on {a_:.1f} = {m_ - a_:+.1f} <= -3 (uses its imagination): "
+          f"{'holds' if m_ - a_ <= -3 else 'not shown'}")
 # LOG-068: whether D2 is indicated (registered before any of its inputs is seen; D2 itself is designed on 2026-12-11)
 import json  # noqa: E402
 import re  # noqa: E402

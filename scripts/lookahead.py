@@ -43,6 +43,7 @@ At every new action chunk (every n_action_steps env steps), for a TT foresight p
      is the plain policy. Twelve runs (3 calls x 4 candidates) of the same episodes give, per call, the eventual
      outcome of each candidate. Logs: AUGUR_LA_LOGDIR/c<chunk>.npz (prog, succ, fsd, zprog, a0, call, k; from LOG-067
      also tgt, the candidates' outcome targets (B, N, 3, K, d) in float16, so a new progress head can be scored offline).
+     LOG-071: AUGUR_CEIL_M=<m> (default 3) runs each candidate open loop for 10 m steps with marks at 1..m s (m <= 5).
      LOG-069 (design D2): with AUGUR_RICH_HEAD=<file>, mode prog scores each outcome with that head applied to the
      outcome's 4x4-grid features (fs_targets.Targets.frame_both) instead of the model's progress head; the ceiling
      (mode ceil, candidate run k = 0 only) also logs those features as "rich" (B, N, 3, 16, d) in float16.
@@ -190,7 +191,7 @@ class Lookahead:
         self.ncall = 0
         if mode == "ceil":
             self.ceil_c, self.ceil_k = int(os.environ["AUGUR_CEIL_CALL"]), int(os.environ["AUGUR_CEIL_K"])
-            assert 0 <= self.ceil_k < n and 30 <= policy.config.chunk_size
+            assert 0 <= self.ceil_k < n and 10 * int(os.environ.get("AUGUR_CEIL_M", "3")) <= policy.config.chunk_size  # LOG-071
         if mode == "bdir3":
             self.theta = float(os.environ["AUGUR_BDIR3_THETA"])
         self.rich_head = None
@@ -444,7 +445,7 @@ def _ceil_impl(self, batch, b, kwargs):
     self.stats["calls"] += 1
     env = self.env
     env.call("la_save")
-    M, EV = 3, 10
+    M, EV = int(os.environ.get("AUGUR_CEIL_M", "3")), 10  # LOG-071: AUGUR_CEIL_M=5 marks 1..5 s
     P = torch.zeros((b, self.n, M))
     S = torch.zeros((b, self.n, M), dtype=torch.bool)
     F = torch.zeros((b, self.n))
