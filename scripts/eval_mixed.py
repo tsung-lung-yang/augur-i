@@ -17,6 +17,8 @@ Environment variables:
                      this string. Never set in registered evaluations.
   AUGUR_FS_LOG       analysis only (LOG-010): directory for the per-rollout imagination-error
                      logs of scripts/fs_log.py (foresight checkpoints only; actions unchanged).
+  AUGUR_TTT=1        LOG-080: test-time self-adaptation from the imagination error (scripts/ttt.py).
+  AUGUR_DR=<N>       LOG-080: detection-then-resample with N candidates (scripts/detect_resample.py).
 Foresight checkpoints (augur_train.json names a target, LOG-005): the foresight module is
 installed on the loaded policy and its weights loaded from augur.safetensors; checkpoints
 without one (T0) are evaluated exactly as before.
@@ -180,6 +182,14 @@ def _make_policy_augur(*args, **kwargs):
             import lookahead
 
             lookahead.install(E, policy, path)
+        if os.environ.get("AUGUR_TTT"):  # LOG-080: test-time self-adaptation (scripts/ttt.py)
+            import ttt
+
+            ttt.install(E, policy, path)
+        if os.environ.get("AUGUR_DR"):  # LOG-080: detection-then-resample (scripts/detect_resample.py)
+            import detect_resample
+
+            detect_resample.install(E, policy, path)
     return policy
 
 
