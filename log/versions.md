@@ -2,7 +2,7 @@
 
 > 中文版；英文版是 `log/en/versions.md`。兩者不一致時，以英文版為準。
 
-- **範圍：** LOG-071 到 LOG-081 中有命名的版本。更早的探索項目沿用代號，這裡不編號；有遺漏的話，由之後的 LOG 更正。
+- **範圍：** LOG-071 到 LOG-082 中有命名的版本。更早的探索項目沿用代號，這裡不編號；有遺漏的話，由之後的 LOG 更正。
 - **編號：** 每條線依登記順序編號。
 - **診斷：** 列出但不編號，不能算某條線的成功。
 
@@ -12,6 +12,7 @@
 | gen | gen-v2 | m_invarrc_t3tr | gen-v1 改用 RandConv 擾動 | s0 開發 36.7；s1 已排 |
 | gen | gen-v3 | c_actinv_t3tr | gen-v1 ＋ 動作空間不變性 | C-2 −4.3；未晉級 |
 | gen | gen-v4 | x80-ttt | m_invar s0 上的測試時自我調整（LOG-080） | 執行中 |
+| gen | gen-v5 | gen5_fs03_t3tt | d1_gate 配方，預見權重 0.3（LOG-082）；(X81-NOFS) ≥ +2 才跑 seed 0 | 已排（有條件） |
 | gen | 診斷 | gcon_nofs_t3tt | d1_gate 配方去掉預見損失（LOG-081） | 已排 |
 | rep | rep-v1 | d1_gate_t3tt | 閘門想像 ＋ 條件 dropout 0.5，TT | 開發 +3.6、+3.1（2 種子）：候選；held-out s0 +3.9（已看過，不計入）；離線依賴比 0.999 |
 | rep | rep-v2 | d1_gate_t5tt | rep-v1 配方套用到 T5 目標（LOG-081） | 已排 |
@@ -30,6 +31,7 @@
 | gen | m_invarrc | gen-v2 |
 | gen | c_actinv | gen-v3 |
 | gen | x80-ttt | gen-v4 |
+| gen | gen5_fs03_t3tt | gen-v5 |
 | rep | d1_gate | rep-v1 |
 | rep | d1_gate_t5tt | rep-v2 |
 | rsn | 方向 B | rsn-v1 |

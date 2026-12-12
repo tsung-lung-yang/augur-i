@@ -2,7 +2,7 @@
 
 > English version; the Chinese version is `log/versions.md`. If they differ, this English version governs.
 
-- **Scope:** versions named in LOG-071 to LOG-081. Earlier exploratory items keep their code names and are not numbered here. A later LOG corrects any omission.
+- **Scope:** versions named in LOG-071 to LOG-082. Earlier exploratory items keep their code names and are not numbered here. A later LOG corrects any omission.
 - **Numbering:** in registration order within each line.
 - **Diagnostics:** listed but not numbered; they cannot count as a line's success.
 
@@ -12,6 +12,7 @@
 | gen | gen-v2 | m_invarrc_t3tr | gen-v1 with a RandConv view | s0 dev 36.7; s1 queued |
 | gen | gen-v3 | c_actinv_t3tr | gen-v1 + action-space invariance | C-2 −4.3; did not advance |
 | gen | gen-v4 | x80-ttt | test-time self-adaptation on m_invar s0 (LOG-080) | running |
+| gen | gen-v5 | gen5_fs03_t3tt | d1_gate recipe, foresight weight 0.3 (LOG-082); seed 0 only if (X81-NOFS) >= +2 | queued (conditional) |
 | gen | diagnostic | gcon_nofs_t3tt | d1_gate recipe without the foresight loss (LOG-081) | queued |
 | rep | rep-v1 | d1_gate_t3tt | gated imagination + conditioning dropout 0.5, TT | dev +3.6, +3.1 (2 seeds): candidate; held-out s0 +3.9 (seen, does not count); offline dependency 0.999 |
 | rep | rep-v2 | d1_gate_t5tt | rep-v1 recipe on the T5 target (LOG-081) | queued |
@@ -30,6 +31,7 @@
 | gen | m_invarrc | gen-v2 |
 | gen | c_actinv | gen-v3 |
 | gen | x80-ttt | gen-v4 |
+| gen | gen5_fs03_t3tt | gen-v5 |
 | rep | d1_gate | rep-v1 |
 | rep | d1_gate_t5tt | rep-v2 |
 | rsn | direction B | rsn-v1 |
